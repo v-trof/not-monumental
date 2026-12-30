@@ -17,6 +17,13 @@ export const slowFrame = throttled(client.frame, 8)
 /** The brick picked in the 3D view, for the world tree to show. */
 export const picked = new Store<{ brick: string } | null>(null)
 
+/** Whether the plan tree and the editor should keep the running step in view. */
+export const follow = persisted('nm.follow', true)
+/** Whether they do right now. Looking around by hand stops it until the next run. */
+export const following = new Store(follow.get())
+/** The user is looking around by hand. */
+export const lookAround = () => { if (following.get() && isLive(client.frame.get())) following.set(false) }
+
 /** Whether the user asked for the build that is on show, rather than typing having caused it. */
 export const askedToRun = new Store(false)
 
@@ -89,6 +96,13 @@ export function startSession() {
   workspace.breakpoints.subscribe(() => {
     const list = workspace.runBreakpoints()
     if (JSON.stringify(list) !== JSON.stringify(sent)) client.send({ type: 'breakpoints', list: (sent = list) })
+  })
+  let runId = 0
+  client.frame.subscribe(() => {
+    const id = client.frame.get()?.runId ?? 0
+    if (id === runId) return
+    runId = id
+    following.set(follow.get())
   })
   // Show the line a breakpoint stopped at.
   let shown: string | undefined

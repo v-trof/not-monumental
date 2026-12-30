@@ -3,7 +3,7 @@ import { Ban, Braces, Check, ChevronDown, ChevronRight, Circle, LocateFixed, Pla
 import { useEffect, useMemo, useState } from 'react'
 import type { NodeStatus, PlanNodeView } from '../engine/protocol.ts'
 import { Icon, Tip, duration } from './kit.tsx'
-import { client } from './session.ts'
+import { client, follow, following } from './session.ts'
 import { useSelect, useStore } from './store.ts'
 import { VirtualList } from './VirtualList.tsx'
 import { workspace } from './workspace.ts'
@@ -30,10 +30,10 @@ export function PlanView() {
   // What the user opened or closed by hand; the rest follows the running path.
   const [chosen, setChosen] = useState<ReadonlyMap<string, boolean>>(new Map())
   const [selected, setSelected] = useState<string | null>(null)
-  const [follow, setFollow] = useState(true)
+  const isFollowing = useStore(following)
   const [json, setJson] = useState(false)
   const rows = useMemo(() => flatten(tree, chosen), [tree, chosen])
-  useEffect(() => { setChosen(new Map()); setSelected(null); setFollow(true) }, [runId])
+  useEffect(() => { setChosen(new Map()); setSelected(null) }, [runId])
 
   const wanted = useMemo(() => [...chosen].filter(([, open]) => open).map(([id]) => id), [chosen])
   useEffect(() => client.send({ type: 'expand', ids: wanted }), [wanted.join()])
@@ -49,13 +49,13 @@ export function PlanView() {
   return (
     <div className="plan">
       <div className="pane-tools">
-        <Toggle className="button" pressed={follow} onPressedChange={setFollow}><Icon of={LocateFixed} />Follow running step</Toggle>
+        <Toggle className="button" pressed={isFollowing} onPressedChange={v => { follow.set(v); following.set(v) }}><Icon of={LocateFixed} />Follow running step</Toggle>
         <Toggle className="button" pressed={json} onPressedChange={setJson}><Icon of={Braces} />JSON</Toggle>
       </div>
       {!tree ? <p className="empty">Run a plan to see its steps.</p> : (
         <VirtualList
           label="Plan" role="tree" count={rows.length} rowHeight={22} keyOf={i => rows[i].n.id} selected={index}
-          onSelect={i => { const { n } = rows[i]; setSelected(n.id); setFollow(false); if (n.loc) workspace.openLoc(n.loc) }}
+          onSelect={i => { const { n } = rows[i]; setSelected(n.id); following.set(false); if (n.loc) workspace.openLoc(n.loc) }}
           onOpen={i => toggle(rows[i])}
           onKey={(e, i) => {
             if (e.key === 'ArrowRight') toggle(rows[i], true)
@@ -64,8 +64,8 @@ export function PlanView() {
               else setSelected(rows[i].n.id.replace(/\.?\d+$/, '') || rows[i].n.id)
             }
           }}
-          show={follow && running >= 0 ? { index: running, id: rows[running].n.id } : null}
-          onUserScroll={() => setFollow(false)}
+          show={isFollowing && running >= 0 ? { index: running, id: rows[running].n.id } : null}
+          onUserScroll={() => following.set(false)}
           rowProps={i => ({ 'aria-level': rows[i].depth + 1, 'aria-expanded': rows[i].open ?? undefined })}
           row={i => <PlanRow row={rows[i]} onToggle={() => toggle(rows[i])} />}
         />

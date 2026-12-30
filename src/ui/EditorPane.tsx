@@ -10,8 +10,8 @@ import { FileList } from './FileList.tsx'
 import { Icon, Tip } from './kit.tsx'
 import { lspState } from './lsp.ts'
 import { monaco } from './monaco.ts'
-import { askedToRun, client } from './session.ts'
-import { Store, persisted, useSelect, useStore } from './store.ts'
+import { askedToRun, client, following, lookAround } from './session.ts'
+import { Store, persisted, throttled, useSelect, useStore } from './store.ts'
 import { workspace } from './workspace.ts'
 
 const showFiles = persisted('nm.files', true)
@@ -169,6 +169,8 @@ function mountEditor(host: HTMLElement) {
     if (uri && views.get(uri)) editor.restoreViewState(views.get(uri)!)
     paintActive()
     paintBuild()
+    if (workspace.path(uri) !== workspace.steppingTo) lookAround()
+    workspace.steppingTo = null
   })
   // The first model appears once the files are in.
   on(workspace.view, () => { if (workspace.view.get().ready && !editor.getModel() && workspace.active.get()) workspace.active.set(workspace.active.get()) })
@@ -181,8 +183,47 @@ function mountEditor(host: HTMLElement) {
   })
   on(askedToRun, paintBuild)
   subs.push(monaco.editor.onDidChangeMarkers(paintBuild))
+
+  // Keep the running step in view. Slower than frames, so that it can be read.
+  let target = '', lastTick = -1, shownAt = -Infinity
+  const followStep = () => {
+    const f = client.frame.get()
+    if (!f || !following.get() || f.simulating || (f.status !== 'running' && f.status !== 'paused')) return void (target = '')
+    // A place picked in the log stays in view until time moves on from there.
+    if (f.tick !== lastTick && performance.now() - shownAt > 600) shownAt = -Infinity
+    lastTick = f.tick
+    if (shownAt > 0) return
+    const here = workspace.path(shown)
+    const at = f.active.map(l => ({ file: l.file, line: workspace.lineNow(l) })).filter(l => l.line > 0)
+    const visible = editor.getVisibleRanges()
+    // Cranes work at the same time: stay with the one in view rather than jump between them.
+    if (at.some(l => l.file === here && visible.some(r => l.line >= r.startLineNumber && l.line <= r.endLineNumber))) return void (target = '')
+    const next = at.find(l => l.file === here) ?? at[0]
+    if (!next || target === `${next.file}:${next.line}`) return
+    target = `${next.file}:${next.line}`
+    if (next.file === here) return editor.revealLineInCenter(next.line)
+    // What is typed now must not end up in the other file.
+    if (editor.hasWidgetFocus()) (document.activeElement as HTMLElement | null)?.blur()
+    const uri = workspace.uri(next.file)
+    workspace.steppingTo = next.file
+    void workspace.open(uri).then(() => { if (workspace.path(shown) === next.file && following.get()) editor.revealLineInCenter(next.line) })
+  }
+  on(throttled(client.frame, 4), followStep)
+  on(following, followStep)
+  const wheel = () => lookAround()
+  // Capture: the editor keeps wheel events to itself.
+  host.addEventListener('wheel', wheel, { passive: true, capture: true })
+  subs.push(
+    { dispose: () => host.removeEventListener('wheel', wheel, { capture: true }) },
+    editor.onMouseDown(e => { if (e.target.type !== monaco.editor.MouseTargetType.GUTTER_GLYPH_MARGIN) lookAround() }),
+    editor.onKeyDown(e => {
+      const command = e.ctrlKey || e.metaKey || e.altKey || /^(F\d+|Control|Shift|Alt|Meta)$/.test(e.browserEvent.key)
+      if (!command) lookAround()
+    }),
+  )
   on(workspace.reveal, () => {
     const r = workspace.reveal.get()
+    if (r) shownAt = performance.now()
     if (!r || r.uri !== shown) return
     editor.setPosition({ lineNumber: r.range.startLineNumber, column: r.range.startColumn })
     editor.revealRangeInCenterIfOutsideViewport(r.range)

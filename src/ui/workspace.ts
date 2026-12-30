@@ -314,8 +314,11 @@ class Workspace {
     this.onChange()
     return true
   }
+  /** The plan file being opened to show a step, rather than because the user went there. */
+  steppingTo: string | null = null
   /** Show a place in a plan, given as a line of the run. */
   openLoc(loc: Loc) {
+    this.steppingTo = loc.file
     const line = this.lineNow(loc) || loc.line
     void this.open(this.uri(loc.file), { startLineNumber: line, startColumn: 1, endLineNumber: line, endColumn: 1 }, false)
   }
