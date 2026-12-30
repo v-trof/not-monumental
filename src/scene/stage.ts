@@ -19,7 +19,7 @@ const SKY = { top: 0x0a1550, horizon: 0x16308c }
 /** Frames this many ticks apart are played as motion; bigger gaps are jumps through time. */
 const MAX_GAP = 10
 const GIZMO = 76
-const FIT_DIR = new THREE.Vector3(0.72, 0.62, 1).normalize()
+const FIT_DIR = new THREE.Vector3(-0.62, 0.55, -1).normalize()
 const MM = 0.001
 
 /** Site millimetres to three's metres, Y up. */
@@ -166,7 +166,7 @@ export class Stage {
     this.selection.renderOrder = 5
     this.root.add(this.ghosts, this.selection)
 
-    this.camera.position.set(3.4, 2.6, 5.2)
+    this.camera.position.set(-2.4, 2.4, -5.2)
     const c = this.controls = new OrbitControls(this.camera, this.canvas)
     c.target.set(0.8, 0.8, 0)
     c.enableDamping = true
@@ -256,7 +256,7 @@ export class Stage {
   view(v: ViewPreset, instant = false) {
     const points = this.outline()
     if (!points.length) return
-    const dir = v === 'fit' ? FIT_DIR.clone() : v === 'front' ? new THREE.Vector3(0, 0.06, 1) : new THREE.Vector3(0, 1, 0.001)
+    const dir = v === 'fit' ? FIT_DIR.clone() : v === 'front' ? new THREE.Vector3(0, 0.06, -1) : new THREE.Vector3(0, 1, -0.001)
     this.frame(points, dir.normalize(), 0.9, instant)
     this.touched = v !== 'fit'
   }
@@ -444,7 +444,7 @@ export class Stage {
     }
     // Shadows cover the area around Pisa; snap so they do not shimmer while it drives.
     const c = this.sun.target.position.set(Math.round(at.x * 2) / 2, 0.6, Math.round(at.z * 2) / 2 - 0.3)
-    this.sun.position.copy(c).add(_p.set(-4, 7, 3.8))
+    this.sun.position.copy(c).add(_p.set(-4, 7, -3.8))
     const cam = this.sun.shadow.camera
     if (cam.right !== 4.6) {
       cam.left = cam.bottom = -4.6; cam.right = cam.top = 4.6; cam.near = 1; cam.far = 17
