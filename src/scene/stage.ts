@@ -225,7 +225,8 @@ export class Stage {
 
   setFrame(f: Frame | null) {
     const now = performance.now(), c = this.cur
-    if (f && c && f.tick > c.tick && f.tick - c.tick <= MAX_GAP) {
+    // While simulating everything, jump: animating would draw all the time.
+    if (f && c && !f.simulating && f.tick > c.tick && f.tick - c.tick <= MAX_GAP) {
       const dt = now - this.arrived
       if (dt < 200) this.interval += (dt - this.interval) * 0.2
       this.prev = c
@@ -381,7 +382,7 @@ export class Stage {
     const f = this.cur
     if (f) {
       const a = this.prev ? Math.min(1, Math.max(0, (performance.now() - this.arrived) / this.interval)) : 1
-      const w = f.world, moving = f.status === 'running' && f.tick === f.lastTick
+      const w = f.world, moving = f.status === 'running' && !f.simulating && f.tick === f.lastTick
       const alive = moving && (w.pisa.pnp.vibrating || w.pisa.lns.vibrating || w.pisa.lns.flow > 0 || w.panama?.pouring)
       if (!this.settled || alive) {
         this.apply(this.prev?.world ?? w, w, a, moving ? now / 1000 : 0)

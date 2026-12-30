@@ -7,7 +7,11 @@ import { TICK } from './sim.ts'
 const engine = new Engine()
 const post = (m: FromWorker) => self.postMessage(m)
 let built: Built | null = null
-let sentVersion = -1, sentMarks = -1, dirty = true, traceAt = 0, frameAt = 0
+let sentVersion = -1, sentMarks = -1, dirty = true, traceAt = 0, shownAt = 0
+/** The user did something, so show the result right away. */
+let asked = false
+/** While simulating everything, the page is updated this rarely (ms): drawing takes time from simulating. */
+const SIM_UPDATE = 1000
 
 // Plans must be repeatable, so chance comes from the simulated clock.
 let draws = 0, drawPass = -1
@@ -57,7 +61,7 @@ function handle(m: ToWorker) {
 
 self.onmessage = (e: MessageEvent<ToWorker>) => {
   handle(e.data)
-  dirty = true
+  if (e.data.type !== 'ping') dirty = asked = true
 }
 
 let last = performance.now(), owed = 0
@@ -66,8 +70,8 @@ function loop() {
   owed += Math.min(0.1, (t - last) / 1000) * engine.speed
   last = t
   if (engine.sim) {
-    // Work in short turns, so that messages still get through.
-    while (engine.sim && performance.now() - t < 40) engine.advance()
+    // Work in turns, so that messages still get through. Look at the clock only now and then.
+    while (engine.sim && performance.now() - t < 100) for (let i = 0; i < 100 && engine.sim; i++) engine.advance()
     owed = 0
     dirty = true
   } else if (engine.live) {
@@ -79,14 +83,14 @@ function loop() {
       if (performance.now() - t > 14) owed = 0
     }
   } else owed = 0
-  // Showing every step would take longer than simulating it.
-  const simulating = !!engine.sim
-  if (dirty && (!simulating || t - frameAt > 100)) {
+  const simulating = !!engine.sim, now = performance.now()
+  const due = !simulating || asked || now - shownAt >= SIM_UPDATE
+  if (dirty && due) {
     dirty = false
-    frameAt = t
+    if (simulating) shownAt = now
     post({ type: 'frame', frame: engine.frame() })
   }
-  if (engine.version !== sentVersion && t - traceAt > (simulating ? 600 : engine.playing ? 120 : 0)) {
+  if (engine.version !== sentVersion && due && (simulating || t - traceAt > (engine.playing ? 120 : 0))) {
     sentVersion = engine.version
     traceAt = t
     post({ type: 'trace', tree: engine.tree(), ...engine.logPatch() })
@@ -97,6 +101,7 @@ function loop() {
       post({ type: 'marks', marks })
     }
   }
+  asked = false
   setTimeout(loop, simulating ? 0 : 12)
 }
 post({ type: 'ready' })
