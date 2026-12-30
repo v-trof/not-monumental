@@ -107,15 +107,25 @@ export class Plan<W, E, R = void> {
   }
 
   // The same constructors as the free functions below, so `Plan.seq(...)` works too.
+  /** Send a command. With a duration, the step takes at least that long. */
   static cmd = <E>(eff: E, duration?: Duration): Plan<any, E> => cmd(eff, duration)
+  /** Run plans in order. */
   static seq = <W, E>(...inner: Plan<W, E, any>[]): Plan<W, E> => seq(...inner)
+  /** Run plans at the same time; finishes when all of them have. */
   static parallel = <W, E>(...inner: Plan<W, E, any>[]): Plan<W, E> => par(...inner)
+  /** Run plans at the same time; the first to finish cancels the rest. */
   static race = <W, E>(...inner: Plan<W, E, any>[]): Plan<W, E> => race(...inner)
+  /** Decide what to do from a snapshot of the world, taken when this step starts. */
   static dyn = <W, E, R = void>(fun: (w: W) => Plan<W, E, R>): Plan<W, E, R> => dyn(fun)
+  /** Keep running `body` while `pred` holds. */
   static while = <W, E>(pred: (w: W) => boolean, body: Plan<W, E, any>): Plan<W, E> => while_(pred, body)
+  /** Wait until the world satisfies `pred`. Fails after `timeout`, if given. */
   static wait = <W>(pred: (w: W) => boolean, timeout?: Duration): Plan<W, never> => wait(pred, timeout)
+  /** Let time pass. */
   static sleep = (duration: Duration): Plan<any, never> => sleep(duration)
+  /** Return a value. */
   static ret = <R>(value: R): Plan<any, never, R> => ret(value)
+  /** Stop with a reason. */
   static fail = (reason: string): Plan<any, never, never> => fail(reason)
 }
 

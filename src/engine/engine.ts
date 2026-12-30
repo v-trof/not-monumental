@@ -424,7 +424,8 @@ function haltArms(w: Site, active: readonly Active[]): Site {
 }
 
 const source = (f: Function) => {
-  const s = f.toString().replace(/\s+/g, ' ')
+  // Undo what compiling does to imported names: `_site.isFinished.call(void 0, x)` was `isFinished(x)`.
+  const s = f.toString().replace(/\s+/g, ' ').replace(/\b_\w+\.(\w+)(\.call\(void 0, ?)?/g, (_, name, call) => (call ? `${name}(` : name))
   return s.length > 90 ? `${s.slice(0, 88)}…` : s
 }
 
