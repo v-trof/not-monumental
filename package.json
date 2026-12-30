@@ -1,0 +1,31 @@
+{
+  "name": "not-monumental",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "bun run server/dev.ts",
+    "build": "vite build",
+    "start": "bun run server/index.ts",
+    "typecheck": "tsc --noEmit && tsc --noEmit -p workspace",
+    "test": "bun test tests"
+  },
+  "dependencies": {
+    "@base-ui/react": "^1.10.0",
+    "monaco-editor": "^0.58.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-resizable-panels": "^4.28.2",
+    "sucrase": "^3.35.1",
+    "three": "^0.188.0",
+    "typescript": "5",
+    "typescript-language-server": "^6.1.0"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.5.0",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@types/three": "^0.188.0",
+    "@vitejs/plugin-react": "^6.4.0",
+    "vite": "^8.4.6"
+  }
+}

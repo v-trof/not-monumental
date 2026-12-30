@@ -1,0 +1,8 @@
+{
+  "compilerOptions": {
+    "target": "ES2023", "lib": ["ES2023"], "module": "ESNext", "moduleResolution": "bundler",
+    "strict": true, "noEmit": true, "skipLibCheck": true, "allowImportingTsExtensions": true, "types": [],
+    "paths": { "@nm/plan": ["../src/core/plan.ts"], "@nm/site": ["../src/core/site.ts"] }
+  },
+  "include": ["**/*.ts"]
+}
