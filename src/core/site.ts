@@ -3,8 +3,8 @@
  * Millimetres, degrees and litres throughout. +X runs along the wall, +Y
  * points from the robots to the wall, +Z is up.
  */
-import { Plan, cmd } from './plan.ts'
-import { ARM, ARMS, HOPPER, PANAMA, PETRA, WAGON, fk } from './robot.ts'
+import type { Plan } from './plan.ts'
+import { ARM, HOPPER, PANAMA, PETRA, fk } from './robot.ts'
 
 export * from './robot.ts'
 
@@ -93,13 +93,14 @@ export type Hopper = Crane & {
 
 export type Pisa = {
   pose: Pose2
-  /** Levelling legs: 0 up, 1 planted. The wagon only drives with legs up, and cranes only work with legs planted. */
+  /** Levelling legs: 0 up, 1 planted. The wagon only drives with legs up; gripping, laying mortar and straight lines need them planted. */
   legs: number
   speed: number
   pnp: Gripper
   lns: Hopper
 }
-export type Bay = { color: BrickColor; count: number }
+/** A stack of bricks in Petra. `half` bays hold half bricks for the ends of courses. */
+export type Bay = { color: BrickColor; count: number; half?: boolean }
 export type Petra = {
   pose: Pose2
   speed: number
@@ -356,7 +357,7 @@ export const jointsOf = (site: Site, arm: ArmId): ArmJoints => {
 /** Where a crane's tool is, in the site frame. */
 export const toolPose = (site: Site, arm: ArmId): Pose3 => fk(site.pisa.pose, arm, jointsOf(site, arm)).tool
 
-/** Is any part of a brick this size at `pose` overlapping another brick, ignoring `except`? Rough: uses radii along the wall. */
+/** Distance along the ground from a crane's mast to a point. */
 export const mastDistance = (site: Site, arm: ArmId, p: { x: number; y: number }) => {
   const m = fk(site.pisa.pose, arm, jointsOf(site, arm)).mast
   return Math.hypot(p.x - m.x, p.y - m.y)
@@ -364,4 +365,3 @@ export const mastDistance = (site: Site, arm: ArmId, p: { x: number; y: number }
 /** Furthest a crane can reach from its mast. */
 export const MAX_REACH = ARM.link1 + ARM.link2
 
-export { ARMS, WAGON, cmd }

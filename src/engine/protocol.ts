@@ -100,9 +100,13 @@ export type ToWorker =
   | { type: 'knock'; brick: string; impulse: { x: number; y: number; z: number } }
   | { type: 'remove-brick'; brick: string }
   | { type: 'edit-world'; path: (string | number)[]; value: unknown }
+  /** Replace the world, after the worker had to be restarted. */
+  | { type: 'adopt-world'; world: Site }
+  | { type: 'ping' }
 
 export type FromWorker =
   | { type: 'ready' }
+  | { type: 'pong' }
   | { type: 'frame'; frame: Frame }
   | { type: 'trace'; trace: Trace }
   | { type: 'marks'; marks: TimelineMark[] }

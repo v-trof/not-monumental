@@ -1,0 +1,204 @@
+import { describe, expect, test } from 'bun:test'
+import { Engine } from '../src/engine/engine.ts'
+import { BuildFailure } from '../src/engine/build.ts'
+import { ik, fk, isFinished, isPlaced, type Site } from '../src/core/site.ts'
+import { build, go } from './helpers.ts'
+
+const placed = (w: Site) => w.wall.slots.filter(s => isPlaced(w, s)).length
+const run = (entry: string, extra?: Record<string, string>) => {
+  const e = new Engine()
+  e.run(build(entry, extra), 'fresh')
+  return e
+}
+const plan = (body: string) => ({ 't.ts': `import * as P from '@nm/plan'; import * as S from '@nm/site';\nconst {Plan,cmd,seq,par,dyn,race,wait,ret,sleep,ms,sec,fail,update,ensure,noop,while_,until} = P; const {Cmd,pnp,lns,wagon} = S;\nexport default ${body}` })
+const lift = (e: Engine) => e.world.pisa.pnp.joints.lift.pos
+
+/** A repeatable random source. */
+const rng = (seed: number) => () => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff)
+
+test('inverse kinematics lands where forward kinematics says', () => {
+  const r = rng(7), base = { x: 120, y: -800, heading: 12 }
+  let hits = 0
+  for (let i = 0; i < 500; i++) {
+    const arm = i % 2 ? 'pnp' : 'lns'
+    const t = { x: r() * 2400 - 1200, y: r() * 2400 - 2000, z: r() * 1000, yaw: r() * 360 - 180 }
+    const s = ik(base, arm, t, { lift: 500, swing: 0, elbow: 60, wrist: 0 })
+    if (!s.ok) continue
+    hits++
+    const p = fk(base, arm, s.joints).tool
+    expect(Math.hypot(p.x - t.x, p.y - t.y, p.z - t.z)).toBeLessThan(0.01)
+    expect(Math.abs(Math.sin(((p.yaw - t.yaw) * Math.PI) / 180))).toBeLessThan(1e-6)
+  }
+  expect(hits).toBeGreaterThan(200)
+})
+
+describe('the plan language', () => {
+  test('bind passes values, update writes the world, zoom narrows it', () => {
+    const e = run('t.ts', plan(`seq(
+      ret(1100).bind(v => cmd(Cmd.actuate(pnp, 'lift', v))),
+      update(n => ({ ...n, seen: true })).zoom('notes'))`))
+    expect(go(e).status).toBe('done')
+    expect(lift(e)).toBe(1100)
+    expect(e.world.notes.seen).toBe(true)
+  })
+  test('race cancels the loser and the arm stops', () => {
+    const e = run('t.ts', plan(`until(s => s.pisa.pnp.joints.lift.pos > 1000, cmd(Cmd.actuate(pnp, 'lift', 1700)))`))
+    expect(go(e).status).toBe('done')
+    expect(lift(e)).toBeLessThan(1100)
+    expect(e.logView()[0].status).toBe('cancelled')
+  })
+  test('failure stops siblings; recover and retry handle it', () => {
+    const bad = `par(cmd(Cmd.actuate(pnp, 'lift', 9999)), cmd(Cmd.actuate(lns, 'lift', 1500)))`
+    const e = run('t.ts', plan(bad))
+    expect(go(e).status).toBe('failed')
+    expect(e.state.message).toContain('outside 0..1750')
+    const f = run('t.ts', plan(`${bad}.retry(2).recover(r => cmd(Cmd.say(r)))`))
+    expect(go(f).status).toBe('done')
+    expect(f.logView().at(-2)!.text).toContain('outside')
+  })
+  test('two commands cannot share a joint', () => {
+    const e = run('t.ts', plan(`par(cmd(Cmd.actuate(pnp, 'lift', 100)), cmd(Cmd.actuate(pnp, 'lift', 1500)))`))
+    expect(go(e).message).toContain('busy')
+  })
+  test('loops without commands and endless recursion fail instead of hanging', () => {
+    expect(go(run('t.ts', plan(`while_(() => true, noop)`))).message).toContain('without any time passing')
+    expect(go(run('t.ts', plan(`(() => { const f = () => dyn(() => f()); return f() })()`))).status).toBe('failed')
+    expect(go(run('t.ts', plan(`dyn(() => { throw new Error('boom') })`))).message).toContain('boom')
+  })
+  test('wait can time out and a slow step lasts its duration', () => {
+    expect(go(run('t.ts', plan(`wait(() => false, sec(1))`))).message).toContain('Waited 1 s')
+    const e = run('t.ts', plan(`cmd(Cmd.setpoint(pnp, 'lift', 950), sec(3))`))
+    go(e)
+    expect(e.state.tick / 30).toBeCloseTo(3, 0)
+  })
+  test('build errors point at a line', () => {
+    try {
+      build('x.ts', { 'x.ts': 'const a = 1\nconst = 2\n' })
+      throw new Error('should not build')
+    } catch (e) {
+      expect(e).toBeInstanceOf(BuildFailure)
+      expect((e as BuildFailure).loc?.line).toBe(2)
+    }
+  })
+})
+
+describe('building walls', () => {
+  test('from depots', () => {
+    const e = run('04-build-a-wall.ts')
+    expect(go(e).message).toBeUndefined()
+    expect(isFinished(e.world)).toBe(true)
+  })
+  test('with the whole fleet, in two colours, refilling the hopper', () => {
+    const e = run('05-whole-fleet.ts')
+    const s = go(e, 7200)
+    expect(s.message).toBeUndefined()
+    expect(isFinished(s.world)).toBe(true)
+    expect(e.logView().filter(l => l.text.startsWith('pour')).length).toBeGreaterThan(1)
+  })
+  test('stopping at any moment and running again finishes the wall', () => {
+    for (let seed = 1; seed <= 12; seed++) {
+      const r = rng(seed), entry = seed % 2 ? '04-build-a-wall.ts' : '05-whole-fleet.ts'
+      const e = run(entry)
+      for (let i = 0; i < 12; i++) {
+        go(e, r() * 40)
+        e.stop()
+        e.run(build(entry), 'keep-world')
+      }
+      const s = go(e, 7200)
+      expect({ seed, status: s.status, message: s.message }).toEqual({ seed, status: 'done', message: undefined })
+      expect(isFinished(s.world)).toBe(true)
+    }
+  }, 60_000)
+  test('knocked bricks are put back', () => {
+    const e = run('04-build-a-wall.ts')
+    const r = rng(3)
+    for (let i = 0; i < 6; i++) {
+      go(e, 60)
+      const mine = Object.values(e.world.bricks).filter(b => !b.heldBy && b.pose.y > -200)
+      e.knock(mine[Math.floor(r() * mine.length)].id, { x: (r() - 0.5) * 600, y: r() > 0.5 ? 500 : -500, z: 100 })
+    }
+    const s = go(e, 7200)
+    expect(s.message).toBeUndefined()
+    expect(isFinished(s.world)).toBe(true)
+  })
+  test('a changed design is adopted without losing the wall', () => {
+    const e = run('04-build-a-wall.ts')
+    go(e, 100)
+    const before = placed(e.world)
+    expect(before).toBeGreaterThan(3)
+    const taller = { '04-build-a-wall.ts': (require('node:fs').readFileSync('workspace/04-build-a-wall.ts', 'utf8') as string).replace('courses: 5', 'courses: 6') }
+    e.run(build('04-build-a-wall.ts', taller), 'keep-world')
+    expect(placed(e.world)).toBe(before)
+    expect(e.world.wall.slots.length).toBeGreaterThan(27)
+  })
+})
+
+describe('time travel', () => {
+  test('an old tick is reproduced exactly, and history can be continued from it', () => {
+    const e = run('04-build-a-wall.ts')
+    const seen = new Map<number, string>()
+    while (e.state.status === 'running') {
+      e.advance()
+      if (e.state.tick % 997 === 0) seen.set(e.state.tick, JSON.stringify(e.world))
+    }
+    const end = JSON.stringify(e.world.bricks)
+    for (const [t, w] of [...seen].reverse()) {
+      e.seek(t)
+      expect(JSON.stringify(e.world)).toBe(w)
+    }
+    e.seek(3000)
+    const n = e.logView().length
+    e.resume()
+    expect(e.lastTick).toBe(3000)
+    expect(e.logView().length).toBeLessThan(n)
+    go(e)
+    expect(JSON.stringify(e.world.bricks)).toBe(end)
+  })
+  test('stepping moves from command to command, both ways', () => {
+    const e = run('01-first-command.ts')
+    e.pause()
+    e.stepCommand(1)
+    expect(e.logView().map(l => l.text)).toEqual(['actuate "lift" 1400'])
+    expect(lift(e)).toBe(1400)
+    e.stepCommand(1)
+    expect(lift(e)).toBe(600)
+    e.stepCommand(-1)
+    expect(lift(e)).toBe(1400)
+    e.stepCommand(1)
+    expect(lift(e)).toBe(600)
+    e.resume()
+    expect(go(e).status).toBe('done')
+    expect(lift(e)).toBe(900)
+    expect(e.logView().filter(l => l.machine === 'pnp').length).toBe(3)
+  })
+  test('breakpoints pause before the line runs, once', () => {
+    const e = new Engine()
+    e.setBreakpoints([{ file: '01-first-command.ts', line: 9 }])
+    e.run(build('01-first-command.ts'), 'fresh')
+    expect(go(e).status).toBe('paused')
+    expect(lift(e)).toBe(1400)
+    e.resume()
+    expect(go(e).status).toBe('done')
+  })
+})
+
+describe('physics', () => {
+  test('mortar keeps its volume and is squashed to the joint', () => {
+    const e = run('04-build-a-wall.ts')
+    go(e)
+    const beds = Object.values(e.world.mortar).filter(m => m.bedded)
+    expect(beds.length).toBeGreaterThan(50)
+    for (const m of beds) expect((m.size.l * m.size.w * m.size.h) / 1e6).toBeLessThan(m.volume * 1.35 + 0.001)
+    const flat = beds.filter(m => Math.abs(m.size.h - 10) < 1)
+    expect(flat.length).toBeGreaterThan(40)
+  })
+  test('a brick without support falls and comes to rest', () => {
+    const e = run('04-build-a-wall.ts')
+    go(e)
+    const low = Object.values(e.world.bricks).filter(b => b.pose.y > -50 && b.pose.z < 20)
+    for (const b of low) e.removeBrick(b.id)
+    for (let i = 0; i < 300; i++) e.advance()
+    expect(Object.values(e.world.bricks).every(b => b.asleep)).toBe(true)
+    expect(Math.min(...Object.values(e.world.bricks).filter(b => b.pose.y > -50).map(b => b.pose.z))).toBeLessThan(15)
+  })
+})
