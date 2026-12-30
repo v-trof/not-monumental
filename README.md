@@ -1,5 +1,9 @@
 # not monumental
 
+I was curious how much opus could 1 shot and why their slides didn't show time travel debugging and language sever capabilities for plan
+
+---
+
 A plan editor and simulator for bricklaying robots, inspired by
 [Monumental](https://www.monumental.co) and their post
 [Controlling Robots with TypeScript](https://buildmonumental.substack.com/p/plans-as-data).
