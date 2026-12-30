@@ -1,6 +1,6 @@
 /** The one engine client, and what the UI remembers between visits. */
 import { EngineClient } from '../engine/client.ts'
-import type { Frame, Loc, RunMode } from '../engine/protocol.ts'
+import type { Frame, Limits, Loc, RunMode } from '../engine/protocol.ts'
 import { Store, persisted, throttled } from './store.ts'
 import { FIRST_PLAN, workspace } from './workspace.ts'
 
@@ -23,7 +23,17 @@ export const askedToRun = new Store(false)
 export const isLive = (f: Frame | null) => f?.status === 'running' || f?.status === 'paused'
 export const isPast = (f: Frame | null) => !!f && f.tick < f.lastTick
 
-export function run() {
+/** When Simulate all gives up. */
+export const limits = persisted<Limits>('nm.limits', { hours: 8, idleHours: 0.5 })
+
+/** Finish the plan at hand as fast as possible, or run it from the start if there is nothing to finish. */
+export function simulateAll() {
+  const last = client.frame.get()?.lastStatus
+  if (last === 'running' || last === 'paused') client.send({ type: 'simulate', limits: limits.get() })
+  else run(limits.get())
+}
+
+export function run(simulate?: Limits) {
   const e = entry.get()
   if (!e) return
   workspace.markRun()
@@ -33,7 +43,7 @@ export function run() {
   client.send({ type: 'breakpoints', list: workspace.breakpoints.get() })
   const files = workspace.sources()
   ranWith = JSON.stringify(files)
-  client.send({ type: 'run', files, entry: e, mode: mode.get() })
+  client.send({ type: 'run', files, entry: e, mode: mode.get(), simulate })
 }
 export const pauseOrResume = () => client.send({ type: client.frame.get()?.status === 'running' ? 'pause' : 'resume' })
 export const step = (dir: 1 | -1) => client.send({ type: 'step', dir })

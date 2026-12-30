@@ -128,41 +128,85 @@ const nearest = (a: number, near: number, lim: { min: number; max: number }) => 
 }
 
 /**
- * Inverse kinematics: joints that put the tool at `target` (site frame).
- * Bricks and nozzles look the same turned by 180 degrees, so `symmetric` lets
- * the wrist take the shorter way round.
+ * Every way for an arm to put its tool at `target` (site frame). Bricks and
+ * nozzles look the same turned by 180 degrees, so `symmetric` lets the wrist
+ * take the shorter way round.
  */
-export function ik(base: Pose2, arm: ArmId, target: Pose3, from: ArmJoints, opts: { symmetric?: boolean; keepElbow?: boolean } = {}): IkResult {
+export function postures(base: Pose2, arm: ArmId, target: Pose3, from: ArmJoints, opts: { symmetric?: boolean } = {}): ArmJoints[] | string {
   const spec = ARMS[arm]
   const lift = target.z + spec.toolDrop - ARM.planeZ0
   if (lift < JOINT_LIMITS.lift.min - 0.5 || lift > JOINT_LIMITS.lift.max + 0.5)
-    return { ok: false, reason: `${arm} cannot reach height ${Math.round(target.z)} mm (lift would be ${Math.round(lift)})` }
+    return `${arm} cannot reach height ${Math.round(target.z)} mm (lift would be ${Math.round(lift)})`
   const p = toMachine(base, target)
   const dx = p.x - spec.mast.x, dy = p.y - spec.mast.y
   const d = Math.hypot(dx, dy)
   const { link1: l1, link2: l2 } = ARM
   const c2 = (d * d - l1 * l1 - l2 * l2) / (2 * l1 * l2)
-  if (c2 > 1 + 1e-9) return { ok: false, reason: `${arm} cannot reach that far (${Math.round(d)} mm, reach is ${l1 + l2})` }
-  if (c2 < Math.cos(rad(JOINT_LIMITS.elbow.max))) return { ok: false, reason: `${arm} cannot reach that close to its mast (${Math.round(d)} mm)` }
+  if (c2 > 1 + 1e-9) return `${arm} cannot reach that far (${Math.round(d)} mm, reach is ${l1 + l2})`
+  if (c2 < Math.cos(rad(JOINT_LIMITS.elbow.max))) return `${arm} cannot reach that close to its mast (${Math.round(d)} mm)`
   const q = Math.acos(Math.min(1, Math.max(-1, c2)))
-  let best: { cost: number; joints: ArmJoints } | undefined
+  const out: ArmJoints[] = []
   for (const s of [1, -1]) {
-    const e = s * q
-    if (opts.keepElbow && Math.abs(from.elbow) > 1 && Math.sign(from.elbow) !== s) continue
-    const a = Math.atan2(dy, dx) - Math.atan2(l2 * Math.sin(e), l1 + l2 * Math.cos(e))
-    const swing = nearest(deg(a), from.swing, JOINT_LIMITS.swing)
-    if (swing === undefined) continue
-    const elbow = deg(e)
-    const need = target.yaw - base.heading - swing - elbow
-    const wrists = (opts.symmetric === false ? [need] : [need, need + 180])
-      .map(v => nearest(v, from.wrist, JOINT_LIMITS.wrist))
-      .filter(v => v !== undefined)
-      .sort((x, y) => Math.abs(x - from.wrist) - Math.abs(y - from.wrist))
-    if (!wrists.length) continue
+    const e = s * q, elbow = deg(e)
+    const a = deg(Math.atan2(dy, dx) - Math.atan2(l2 * Math.sin(e), l1 + l2 * Math.cos(e)))
+    for (const swing of [a - 360, a, a + 360]) {
+      if (swing < JOINT_LIMITS.swing.min - 1e-6 || swing > JOINT_LIMITS.swing.max + 1e-6) continue
+      const need = target.yaw - base.heading - swing - elbow
+      const wrist = (opts.symmetric === false ? [need] : [need, need + 180])
+        .map(v => nearest(v, from.wrist, JOINT_LIMITS.wrist))
+        .filter(v => v !== undefined)
+        .sort((x, y) => Math.abs(x - from.wrist) - Math.abs(y - from.wrist))[0]
+      if (wrist !== undefined) out.push({ lift: Math.max(0, lift), swing, elbow, wrist })
+    }
+  }
+  return out.length ? out : `${arm} has no joint solution within limits`
+}
+
+/** Inverse kinematics: the posture nearest to `from` that puts the tool at `target`. */
+export function ik(base: Pose2, arm: ArmId, target: Pose3, from: ArmJoints, opts: { symmetric?: boolean; keepElbow?: boolean } = {}): IkResult {
+  const all = postures(base, arm, target, from, opts)
+  if (typeof all === 'string') return { ok: false, reason: all }
+  let best: { cost: number; joints: ArmJoints } | undefined
+  for (const j of all) {
+    if (opts.keepElbow && Math.abs(from.elbow) > 1 && Math.sign(from.elbow) !== Math.sign(j.elbow)) continue
     // Keep elbows away from the other crane's mast.
-    const elbowX = l1 * Math.cos(a) * spec.elbowSide
-    const cost = Math.abs(swing - from.swing) + Math.abs(elbow - from.elbow) * 0.5 - elbowX * 0.4
-    if (!best || cost < best.cost) best = { cost, joints: { lift: Math.max(0, lift), swing, elbow, wrist: wrists[0] } }
+    const outwards = ARM.link1 * Math.cos(rad(j.swing)) * ARMS[arm].elbowSide
+    const cost = Math.abs(j.swing - from.swing) + Math.abs(j.elbow - from.elbow) * 0.5 - outwards * 0.4
+    if (!best || cost < best.cost) best = { cost, joints: j }
   }
   return best ? { ok: true, joints: best.joints } : { ok: false, reason: `${arm} has no joint solution within limits` }
+}
+
+// --- How joints move --------------------------------------------------------
+
+/** Length of a simulation step, seconds. */
+export const TICK = 1 / 30
+
+/** Speed for the next tick, so that motion ramps up and stops in time. */
+export const ramp = (v: number, left: number, max: number, accel: number, dt: number) =>
+  Math.min(v + accel * dt, max, Math.sqrt(2 * accel * Math.max(0, left)) + 1)
+
+/** Move a joint towards its target for one tick. True once it is there. */
+export function driveJoint(j: { pos: number; vel: number; target: number }, name: keyof ArmJoints, speed: number | undefined, dt: number): boolean {
+  const lim = JOINT_LIMITS[name]
+  const left = j.target - j.pos
+  const arrive = () => {
+    j.pos = j.target
+    j.vel = 0
+    return true
+  }
+  if (Math.abs(left) < 1e-3) return arrive()
+  const dir = Math.sign(left)
+  const v = ramp(Math.max(0, j.vel * dir), Math.abs(left), Math.min(lim.speed, speed ?? lim.speed), lim.accel, dt)
+  if (v * dt >= Math.abs(left)) return arrive()
+  j.vel = v * dir
+  j.pos += j.vel * dt
+  return false
+}
+
+/** Speeds at which joints travel together and arrive at about the same time. Joints already there are left out. */
+export function togetherSpeeds(from: ArmJoints, to: Partial<ArmJoints>): { joint: keyof ArmJoints; to: number; speed: number }[] {
+  const moves = (Object.keys(to) as (keyof ArmJoints)[]).map(joint => ({ joint, to: to[joint]!, by: Math.abs(to[joint]! - from[joint]) })).filter(m => m.by > 0.01)
+  const slowest = Math.max(...moves.map(m => m.by / JOINT_LIMITS[m.joint].speed), 0.2)
+  return moves.map(m => ({ joint: m.joint, to: m.to, speed: Math.max(m.by / slowest, 5) }))
 }

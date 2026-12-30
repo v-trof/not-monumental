@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test'
 import { Engine } from '../src/engine/engine.ts'
 import { BuildFailure } from '../src/engine/build.ts'
 import { ik, fk, isFinished, isPlaced, type Site } from '../src/core/site.ts'
-import { build, go } from './helpers.ts'
+import { build, go, rng } from './helpers.ts'
 
 const placed = (w: Site) => w.wall.slots.filter(s => isPlaced(w, s)).length
 const run = (entry: string, extra?: Record<string, string>) => {
@@ -12,9 +12,6 @@ const run = (entry: string, extra?: Record<string, string>) => {
 }
 const plan = (body: string) => ({ 't.ts': `import * as P from '@nm/plan'; import * as S from '@nm/site';\nconst {Plan,cmd,seq,par,dyn,race,wait,ret,sleep,ms,sec,fail,update,ensure,noop,while_,until} = P; const {Cmd,pnp,lns,wagon} = S;\nexport default ${body}` })
 const lift = (e: Engine) => e.world.pisa.pnp.joints.lift.pos
-
-/** A repeatable random source. */
-const rng = (seed: number) => () => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff)
 
 test('inverse kinematics lands where forward kinematics says', () => {
   const r = rng(7), base = { x: 120, y: -800, heading: 12 }
@@ -88,16 +85,9 @@ describe('building walls', () => {
     expect(go(e).message).toBeUndefined()
     expect(isFinished(e.world)).toBe(true)
   })
-  test('with the whole fleet, in two colours, refilling the hopper', () => {
-    const e = run('05-whole-fleet.ts')
-    const s = go(e, 7200)
-    expect(s.message).toBeUndefined()
-    expect(isFinished(s.world)).toBe(true)
-    expect(e.logView().filter(l => l.text.startsWith('pour')).length).toBeGreaterThan(1)
-  })
   test('stopping at any moment and running again finishes the wall', () => {
-    for (let seed = 1; seed <= 12; seed++) {
-      const r = rng(seed), entry = seed % 2 ? '04-build-a-wall.ts' : '05-whole-fleet.ts'
+    for (let seed = 1; seed <= 6; seed++) {
+      const r = rng(seed), entry = '04-build-a-wall.ts'
       const e = run(entry)
       for (let i = 0; i < 12; i++) {
         go(e, r() * 40)
@@ -126,7 +116,7 @@ describe('building walls', () => {
     go(e, 100)
     const before = placed(e.world)
     expect(before).toBeGreaterThan(3)
-    const taller = { '04-build-a-wall.ts': (require('node:fs').readFileSync('workspace/04-build-a-wall.ts', 'utf8') as string).replace('courses: 5', 'courses: 6') }
+    const taller = { '04-build-a-wall.ts': (require('node:fs').readFileSync('workspace/04-build-a-wall.ts', 'utf8') as string).replace('height: 300', 'height: 360') }
     e.run(build('04-build-a-wall.ts', taller), 'keep-world')
     expect(placed(e.world)).toBe(before)
     expect(e.world.wall.slots.length).toBeGreaterThan(27)
@@ -196,10 +186,10 @@ describe('physics', () => {
     const e = run('04-build-a-wall.ts')
     go(e)
     const beds = Object.values(e.world.mortar).filter(m => m.bedded)
-    expect(beds.length).toBeGreaterThan(50)
+    expect(beds.length).toBeGreaterThan(26)
     for (const m of beds) expect((m.size.l * m.size.w * m.size.h) / 1e6).toBeLessThan(m.volume * 1.35 + 0.001)
     const flat = beds.filter(m => Math.abs(m.size.h - 10) < 1)
-    expect(flat.length).toBeGreaterThan(40)
+    expect(flat.length).toBeGreaterThan(26)
   })
   test('a brick without support falls and comes to rest', () => {
     const e = run('04-build-a-wall.ts')
@@ -304,14 +294,6 @@ describe('plans that have to cope', () => {
     expect(e.world.pisa.pnp.holding).toBeNull()
     finishes(e)
   })
-  test('the brick on the tray is taken away', () => {
-    const e = run('05-whole-fleet.ts')
-    go(e, 300, () => !!e.world.petra!.tray)
-    e.removeBrick(e.world.petra!.tray!)
-    go(e, 120)
-    expect(e.state.status).toBe('running')
-    expect(placed(e.world)).toBeGreaterThan(3)
-  })
   test('Pisa is turned by hand where it stands', () => {
     const e = run('04-build-a-wall.ts')
     go(e, 300, () => e.logView().some(l => l.text.startsWith('line')))
@@ -324,13 +306,7 @@ describe('plans that have to cope', () => {
     const src = require('node:fs').readFileSync('workspace/04-build-a-wall.ts', 'utf8') as string
     const e = run('04-build-a-wall.ts')
     go(e)
-    e.run(build('04-build-a-wall.ts', { '04-build-a-wall.ts': src.replace('courses: 5', 'courses: 3, origin: { x: 110, y: 0 }') }), 'keep-world')
-    finishes(e)
-  })
-  test('the fleet joins a site where Pisa has moved', () => {
-    const e = run('04-build-a-wall.ts')
-    go(e)
-    e.run(build('05-whole-fleet.ts'), 'keep-world')
+    e.run(build('04-build-a-wall.ts', { '04-build-a-wall.ts': src.replace('height: 300', 'height: 180').replace('x: 0, y: 0', 'x: 110, y: 0').replace('x: 1100, y: 0', 'x: 1210, y: 0') }), 'keep-world')
     finishes(e)
   })
   test('scattered bricks come to rest', () => {

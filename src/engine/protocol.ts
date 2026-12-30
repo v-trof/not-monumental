@@ -57,13 +57,25 @@ export type Frame = {
   /** Oldest tick still kept. */
   firstTick: number
   status: RunStatus
+  /** Status at the latest tick, also when looking at the past. */
+  lastStatus: RunStatus
   /** Why it failed, or why it paused (`breakpoint plan.ts:12`). */
   message?: string
   runId: number
   speed: number
+  /** Running as fast as possible, until the plan ends or a limit is reached. */
+  simulating: boolean
   world: Site
   /** Source lines being executed right now. */
   active: Loc[]
+}
+
+/** When to give up on simulating a whole plan. In simulated hours. */
+export type Limits = {
+  /** In all. */
+  hours: number
+  /** Without a brick being placed. */
+  idleHours: number
 }
 
 /** Sent less often than frames, and only when changed. */
@@ -80,13 +92,15 @@ export type RunMode =
 
 export type ToWorker =
   /** `files` maps workspace-relative paths to TypeScript source. */
-  | { type: 'run'; files: Record<string, string>; entry: string; mode: RunMode; paused?: boolean }
+  | { type: 'run'; files: Record<string, string>; entry: string; mode: RunMode; paused?: boolean; simulate?: Limits }
   /** Build the plan and its site without running, to preview them. Never touches a world that has history. */
   | { type: 'preview'; files: Record<string, string>; entry: string }
   | { type: 'pause' }
   /** Continue. When looking at the past, this drops the future and branches from here. */
   | { type: 'resume' }
   | { type: 'stop' }
+  /** Carry on from the latest moment as fast as possible. */
+  | { type: 'simulate'; limits: Limits }
   /** Move through time. */
   | { type: 'seek'; tick: number }
   /** Run until the next command starts, or go back to the previous one. */
@@ -108,7 +122,8 @@ export type FromWorker =
   | { type: 'ready' }
   | { type: 'pong' }
   | { type: 'frame'; frame: Frame }
-  | { type: 'trace'; trace: Trace }
+  /** The log is unchanged before `from`. */
+  | { type: 'trace'; tree: PlanNodeView | null; from: number; entries: LogEntry[] }
   | { type: 'marks'; marks: TimelineMark[] }
   /** The plan could not be built. */
   | { type: 'build-error'; message: string; loc?: Loc }

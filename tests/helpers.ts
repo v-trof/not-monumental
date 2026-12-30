@@ -16,3 +16,11 @@ export function go(e: Engine, max = 3600, until: () => boolean = () => false) {
   while (e.state.status === 'running' && e.state.tick < end && !until()) e.advance()
   return e.state
 }
+
+/** The house of the fleet plan, low and without gables, so that it is done sooner. */
+export const lowHouse = (height = 120) => ({
+  '05-whole-fleet.ts': readFileSync('workspace/05-whole-fleet.ts', 'utf8').replace('HEIGHT = 840', `HEIGHT = ${height}`).replaceAll('gable: true', 'gable: false').replaceAll(/sill: \d+/g, 'sill: 60'),
+})
+
+/** A repeatable random source. */
+export const rng = (seed: number) => () => ((seed = (seed * 1103515245 + 12345) & 0x7fffffff) / 0x7fffffff)

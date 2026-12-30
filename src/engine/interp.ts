@@ -65,8 +65,39 @@ export function cancel(x: Exec, ctx: Pick<Ctx, 'now' | 'cancel'>): Exec {
   return { ...x, status: 'cancelled', endedAt: ctx.now, kids: x.kids.map(k => cancel(k, ctx)) }
 }
 
+/**
+ * What is worth remembering of the plan of a node that is done. Its functions
+ * hold on to the worlds they were given, which would keep every one in memory.
+ */
+function remains(x: Exec): AnyPlan {
+  const { node, loc } = x.plan, kids = x.kids.map(k => k.plan)
+  const text = (f: Function) => {
+    const s = f.toString()
+    return { toString: () => s }
+  }
+  switch (node.tag) {
+    case 'dyn':
+    case 'update':
+    case 'bind':
+    case 'recover':
+    case 'zoom': return { node: { tag: node.tag }, loc } as unknown as AnyPlan
+    case 'named': return { node: { ...node, inner: kids[0] }, loc } as unknown as AnyPlan
+    case 'seq':
+    case 'par':
+    case 'race': return { node: { tag: node.tag, inner: kids }, loc } as unknown as AnyPlan
+    case 'while':
+    case 'wait': return { node: { tag: node.tag, pred: text(node.pred) }, loc } as unknown as AnyPlan
+    default: return x.plan
+  }
+}
+
 /** Advance a node as far as it goes without time passing. */
-export function step(x0: Exec, ctx: Ctx): Exec {
+export function step(x: Exec, ctx: Ctx): Exec {
+  const next = advance(x, ctx)
+  return next.status === 'done' && next !== x ? { ...next, plan: remains(next) } : next
+}
+
+function advance(x0: Exec, ctx: Ctx): Exec {
   if (settled(x0)) return x0
   const node = x0.plan.node
   let x = x0

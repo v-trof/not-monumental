@@ -7,7 +7,7 @@ import { TICK } from './sim.ts'
 const engine = new Engine()
 const post = (m: FromWorker) => self.postMessage(m)
 let built: Built | null = null
-let sentVersion = -1, sentMarks = -1, dirty = true, traceAt = 0
+let sentVersion = -1, sentMarks = -1, dirty = true, traceAt = 0, frameAt = 0
 
 // Plans must be repeatable, so chance comes from the simulated clock.
 let draws = 0, drawPass = -1
@@ -30,13 +30,17 @@ function handle(m: ToWorker) {
         const f = e instanceof BuildFailure ? e : new BuildFailure(String(e))
         return post({ type: 'build-error', message: f.message, loc: f.loc })
       }
-      if (m.type === 'run') engine.run(built, m.mode, m.paused)
-      else engine.preview(built)
+      if (m.type === 'preview') engine.preview(built)
+      else {
+        engine.run(built, m.mode, m.paused)
+        if (m.simulate) engine.simulate(m.simulate)
+      }
       return
     }
     case 'pause': return engine.pause()
     case 'resume': return engine.resume()
     case 'stop': return engine.stop()
+    case 'simulate': return engine.simulate(m.limits)
     case 'seek': return engine.seek(m.tick)
     case 'step': return engine.stepCommand(m.dir)
     case 'speed': return void (engine.speed = Math.max(0.05, Math.min(64, m.value)))
@@ -61,7 +65,12 @@ function loop() {
   const t = performance.now()
   owed += Math.min(0.1, (t - last) / 1000) * engine.speed
   last = t
-  if (engine.live) {
+  if (engine.sim) {
+    // Work in short turns, so that messages still get through.
+    while (engine.sim && performance.now() - t < 40) engine.advance()
+    owed = 0
+    dirty = true
+  } else if (engine.live) {
     while (owed >= TICK && engine.live) {
       engine.advance()
       owed -= TICK
@@ -70,14 +79,17 @@ function loop() {
       if (performance.now() - t > 14) owed = 0
     }
   } else owed = 0
-  if (dirty) {
+  // Showing every step would take longer than simulating it.
+  const simulating = !!engine.sim
+  if (dirty && (!simulating || t - frameAt > 100)) {
     dirty = false
+    frameAt = t
     post({ type: 'frame', frame: engine.frame() })
   }
-  if (engine.version !== sentVersion && t - traceAt > (engine.playing ? 120 : 0)) {
+  if (engine.version !== sentVersion && t - traceAt > (simulating ? 600 : engine.playing ? 120 : 0)) {
     sentVersion = engine.version
     traceAt = t
-    post({ type: 'trace', trace: { tree: engine.tree(), log: engine.logView() } })
+    post({ type: 'trace', tree: engine.tree(), ...engine.logPatch() })
     const marks = engine.marksView()
     const key = marks.length * 1e6 + (marks.at(-1)?.tick ?? 0)
     if (key !== sentMarks) {
@@ -85,7 +97,7 @@ function loop() {
       post({ type: 'marks', marks })
     }
   }
-  setTimeout(loop, 12)
+  setTimeout(loop, simulating ? 0 : 12)
 }
 post({ type: 'ready' })
 loop()

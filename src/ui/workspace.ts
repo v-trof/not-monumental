@@ -36,9 +36,11 @@ const loading = new Set<Doc>()
 export const FIRST_PLAN = '04-build-a-wall.ts'
 
 const NEW_PLAN = `import { Plan } from '@nm/plan'
-import { Cmd, defineSite, stretcherBond, type SitePlan } from '@nm/site'
+import { Cmd, defineSite, wallSegment, type SitePlan } from '@nm/site'
 
-export const site = defineSite({ wall: stretcherBond({ length: 1100, courses: 3 }) })
+export const site = defineSite({
+  walls: [wallSegment({ from: { x: 0, y: 0 }, to: { x: 1100, y: 0 }, height: 180 })],
+})
 
 const plan: SitePlan = Plan.seq(
   Plan.cmd(Cmd.say('hello')),

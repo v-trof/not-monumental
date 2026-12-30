@@ -3,15 +3,16 @@
  *
  * A `State` is immutable and complete, so going back in time is picking an
  * older one, and continuing from there is just ticking again. Old states are
- * thinned out to one per second; the ones between are recomputed on demand,
+ * thinned out to one per second, or fewer if there are very many; the ones
+ * between are recomputed on demand,
  * which works because a tick is a pure function of the state before it.
  */
 import type { Loc } from '../core/plan.ts'
-import { cmdText, defineSite, isPlaced, stretcherBond, type Cmd, type Pose2, type Site } from '../core/site.ts'
+import { cmdText, defineSite, isPlaced, jointsOf, selfTouch, toMachine, toSite, wallSegment, wrap, type Cmd, type Pose2, type Site } from '../core/site.ts'
 import { activeLocs, cancel, Interrupt, start, step, type AnyPlan, type Ctx, type Exec } from './interp.ts'
 import { Draft, released } from './physics.ts'
 import type { Built } from './build.ts'
-import type { Frame, LogEntry, PlanNodeView, RunMode, RunStatus, TimelineMark } from './protocol.ts'
+import type { Frame, Limits, LogEntry, PlanNodeView, RunMode, RunStatus, TimelineMark } from './protocol.ts'
 import { halt, send, settling, TICK, tick, uses, type Active } from './sim.ts'
 
 type State = {
@@ -29,6 +30,8 @@ type State = {
 
 const RECENT = 1800
 const KEYFRAME = 30
+/** Old states to keep. With more, they are spaced further apart. */
+const KEEP = 3000
 const BUDGET = 20_000
 /** Levels of the tree that are shown. Browsers cannot send much deeper ones between threads. */
 const MAX_DEPTH = 200
@@ -45,13 +48,25 @@ export class Engine {
   private expanded = new Set<string>()
   private pristine = true
   private ticking = 0
+  private spacing = KEYFRAME
+  private lastBrick = 0
+  /** First log entry that changed since the log was last sent. */
+  private logFrom = 0
   speed = 1
-  playing = false
+  private going = false
+  /** Set while simulating as fast as possible, until the plan ends or a limit is reached. */
+  sim: { from: number; limits: Limits } | null = null
   /** Bumped when log, tree or marks may have changed. */
   version = 0
 
+  get playing() { return this.going }
+  set playing(on: boolean) {
+    this.going = on
+    if (!on) this.sim = null
+  }
+
   constructor() {
-    const world = defineSite({ wall: stretcherBond({ length: 1100, courses: 4 }), depots: [{ at: { x: 500, y: -1500 }, bricks: 24 }] })
+    const world = defineSite({ walls: [wallSegment({ from: { x: 0, y: 0 }, to: { x: 1100, y: 0 }, height: 240 })], depots: [{ at: { x: 500, y: -1500 }, bricks: 24 }] })
     this.cur = { tick: 0, world, exec: null, active: [], nextCmd: 1, status: 'idle', runId: 0, keep: true }
     this.states = [this.cur]
   }
@@ -74,9 +89,10 @@ export class Engine {
     // Reality stays; the goal and any machine that was not there yet are new.
     // Those arrive in their place relative to Pisa, which may have driven to where they would stand.
     else if (own) {
-      const dx = world.pisa.pose.x - own.pisa.pose.x, dy = world.pisa.pose.y - own.pisa.pose.y
-      const beside = <M extends { pose: Pose2 }>(m: M | null) => m && { ...m, pose: { ...m.pose, x: m.pose.x + dx, y: m.pose.y + dy } }
-      world = { ...world, wall: own.wall, petra: world.petra ?? beside(own.petra), panama: world.panama ?? beside(own.panama) }
+      const beside = <M extends { pose: Pose2 }>(m: M | null) => m && {
+        ...m, pose: { ...toSite(world.pisa.pose, toMachine(own.pisa.pose, m.pose)), heading: wrap(m.pose.heading + world.pisa.pose.heading - own.pisa.pose.heading) },
+      }
+      world = { ...world, wall: own.wall, yard: own.yard ?? world.yard, petra: world.petra ?? beside(own.petra), panama: world.panama ?? beside(own.panama) }
     }
     world = halt(world)
     this.pristine = false
@@ -105,6 +121,23 @@ export class Engine {
     this.branch()
     this.replace({ ...this.cur, status: 'running', message: undefined })
     this.playing = true
+  }
+
+  /** Run on from the latest moment, as fast as possible, until the plan ends or one of the limits is reached. */
+  simulate(limits: Limits) {
+    if (this.past) this.seek(this.lastTick)
+    this.resume()
+    if (this.playing) this.sim = { from: this.cur.tick, limits }
+  }
+
+  private checkLimits() {
+    if (!this.sim) return
+    const { from, limits } = this.sim, t = this.cur.tick, hours = (n: number) => (n * TICK) / 3600
+    const over = hours(t - from) >= limits.hours ? `Simulated ${limits.hours} h, the most allowed`
+      : hours(t - Math.max(from, this.lastBrick)) >= limits.idleHours ? `No brick placed for ${limits.idleHours} h` : undefined
+    if (!over) return
+    this.playing = false
+    this.replace({ ...this.cur, status: 'paused', message: over })
   }
 
   stop() {
@@ -207,7 +240,6 @@ export class Engine {
   }
 
   edit(path: (string | number)[], value: unknown) {
-    this.branch()
     const set = (o: any, i: number): any => {
       if (i === path.length) return value
       const c = Array.isArray(o) ? [...o] : { ...o }
@@ -228,6 +260,12 @@ export class Engine {
       const crane = (world.pisa as any)[arm]
       world = { ...world, pisa: { ...world.pisa, [arm]: { ...crane, joints: { ...crane.joints, [j]: { pos: value, target: value, vel: 0 } } } } }
     }
+    if (a === 'pisa') {
+      const depth = (w: Site) => selfTouch({ pnp: jointsOf(w, 'pnp'), lns: jointsOf(w, 'lns') })?.depth ?? 0
+      // Pisa cannot be put into itself.
+      if (depth(world) > depth(from) + 1e-6) return void this.version++
+    }
+    this.branch()
     if (a === 'bricks' && world.bricks[arm]) world.bricks[arm] = { ...world.bricks[arm], asleep: false }
     this.pristine = false
     this.replace({ ...this.cur, world })
@@ -263,6 +301,7 @@ export class Engine {
     }
     const n = this.cur
     if (n.status !== 'running') this.playing = false
+    else this.checkLimits()
   }
 
   /** Something in the plan broke the simulator itself. That fails the plan; it must not stop the clock. */
@@ -339,7 +378,7 @@ export class Engine {
       })
       for (const { id } of cancelled) this.closeLog(id, 'cancelled', now)
       for (const a of r.active) if (a.state.status !== 'running') this.closeLog(a.id, a.state.status === 'ok' ? 'ok' : 'failed', now + TICK, a.state.error)
-      if (r.world.bricks !== c.world.bricks) this.markPlaced(c.world, r.world, t)
+      this.markPlaced(r.world, r.rested, t)
       if (status !== 'running') {
         const failed = status === 'failed'
         this.marks.push({ tick: t, kind: failed ? 'fail' : 'done', label: message ?? 'Plan finished' })
@@ -349,17 +388,18 @@ export class Engine {
     return { tick: t, world: r.world, exec, active: status === 'running' ? r.active : [], nextCmd, status, message, runId: c.runId, keep: false }
   }
 
-  private markPlaced(a: Site, b: Site, t: number) {
-    // Only a brick that just came to rest can fill a slot.
-    for (const k in b.bricks) {
-      const n = b.bricks[k], o = a.bricks[k]
-      if (n === o || !n.asleep || !o || o.asleep) continue
-      const slot = b.wall.slots.find(s => Math.abs(s.pose.x - n.pose.x) < 10 && Math.abs(s.pose.z - n.pose.z) < 10 && isPlaced(b, s))
+  private markPlaced(b: Site, rested: string[], t: number) {
+    for (const k of rested) {
+      const n = b.bricks[k]
+      if (!n?.asleep) continue
+      const slot = b.wall.slots.find(s => Math.abs(s.pose.x - n.pose.x) < 10 && Math.abs(s.pose.y - n.pose.y) < 10 && Math.abs(s.pose.z - n.pose.z) < 10 && isPlaced(b, s))
+      if (slot) this.lastBrick = t
       if (slot) this.marks.push({ tick: t, kind: 'brick', label: slot.id })
     }
   }
 
   private openLog(e: LogEntry) {
+    this.logFrom = Math.min(this.logFrom, this.log.length)
     this.log.push(e)
     this.logById.set(e.id, e)
     this.version++
@@ -368,6 +408,7 @@ export class Engine {
     const e = this.logById.get(id)
     if (!e || e.status !== 'running') return
     Object.assign(e, { status, endedAt: at, error })
+    this.logFrom = Math.min(this.logFrom, this.log.lastIndexOf(e))
     this.version++
   }
 
@@ -379,7 +420,8 @@ export class Engine {
     const i = this.states.length - RECENT
     if (i > 0 && this.states.length % 256 === 0) {
       const edge = s.tick - RECENT
-      this.states = this.states.filter(o => o.keep || o.tick >= edge || o.tick % KEYFRAME === 0)
+      this.states = this.states.filter(o => o.keep || o.tick >= edge || o.tick % this.spacing === 0)
+      if (this.states.length > RECENT + KEEP) this.spacing *= 2
     }
   }
 
@@ -398,6 +440,8 @@ export class Engine {
     this.states = this.states.filter(s => s.tick < t)
     this.states.push(this.cur)
     this.log = this.log.filter(l => l.tick < t)
+    this.logFrom = 0
+    this.lastBrick = Math.min(this.lastBrick, t)
     this.logById = new Map(this.log.map(l => [l.id, l]))
     const active = new Set(this.cur.active.filter(a => a.state.status === 'running').map(a => a.id))
     for (const l of this.log) if (l.endedAt !== undefined && (l.endedAt > now + 1e-9 || active.has(l.id))) Object.assign(l, { status: 'running', endedAt: undefined, error: undefined })
@@ -430,10 +474,16 @@ export class Engine {
     return {
       tick: c.tick, lastTick: this.lastTick, firstTick: this.states[0].tick,
       status: this.past && c.status === 'running' ? 'paused' : c.status,
-      message: c.message, runId: c.runId, speed: this.speed, world: c.world, active: activeLocs(c.exec),
+      lastStatus: this.states.at(-1)!.status, message: c.message, runId: c.runId, speed: this.speed, simulating: !!this.sim, world: c.world, active: activeLocs(c.exec),
     }
   }
   logView = () => this.log
+  /** What changed in the log since the last call: it is the same up to `from`, and `entries` from there. */
+  logPatch() {
+    const from = Math.min(this.logFrom, this.log.length)
+    this.logFrom = this.log.length
+    return { from, entries: this.log.slice(from) }
+  }
   marksView = () => this.marks
   tree = (): PlanNodeView | null => this.cur.exec && this.view(this.cur.exec, 0)
 
@@ -461,11 +511,12 @@ function haltArms(w: Site, active: readonly Active[], cancelled: readonly Active
   const loose = new Set(cancelled.flatMap(a => uses(a.cmd)).filter(u => !busy.has(u)))
   for (const arm of ['pnp', 'lns'] as const)
     for (const [name, j] of Object.entries(pisa[arm].joints)) if (loose.has(`${arm} ${name}`)) Object.assign(j, { target: j.pos, vel: 0 })
-  pisa.speed = 0
+  const parked = (m: 'wagon' | 'petra' | 'panama') => (active.some(a => a.cmd.type === 'drive' && a.cmd.machine === m) ? {} : { speed: 0, driving: null })
+  Object.assign(pisa, parked('wagon'))
   return {
     ...w, pisa,
-    petra: w.petra && { ...w.petra, speed: 0, dispense: active.some(a => a.cmd.type === 'dispense') ? w.petra.dispense : null },
-    panama: w.panama && { ...w.panama, speed: 0, pouring: active.some(a => a.cmd.type === 'pour') && w.panama.pouring },
+    petra: w.petra && { ...w.petra, ...parked('petra'), dispense: active.some(a => a.cmd.type === 'dispense') ? w.petra.dispense : null },
+    panama: w.panama && { ...w.panama, ...parked('panama'), pouring: active.some(a => a.cmd.type === 'pour') && w.panama.pouring },
   }
 }
 

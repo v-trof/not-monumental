@@ -9,7 +9,7 @@ export default Plan.seq(
   Plan.parallel(
     move(pnp, 'swing', 30),
     move(lns, 'lift', 1400),
-    move(lns, 'swing', -200),
+    move(lns, 'swing', 160),
   ),
   move(pnp, 'lift', 1200),
 )

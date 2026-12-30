@@ -1,12 +1,13 @@
 /** The mock robots: carries out commands against the world, one tick at a time. */
 import {
-  HOPPER, JOINT_LIMITS, PANAMA, PETRA, WAAL, cmdText, fk, ik, jointsOf, toSite, toolPose, wrap,
+  HOPPER, JOINT_LIMITS, PANAMA, PETRA, TICK, WAAL, cmdText, driveJoint, fk, ik, jointsOf, ramp, selfTouch, toSite, toolPose, wrap,
   type ArmId, type Cmd, type JointId, type Pose2, type Pose3, type Site,
 } from '../core/site.ts'
-import { Draft, machineRect, overlap, physics, released, squash, stiffMortar, surfaceAt } from './physics.ts'
+import { overlap } from '../core/geometry.ts'
+import { Draft, machineRect, physics, released, squash, stiffMortar, surfaceAt } from './physics.ts'
 import type { CmdState } from './interp.ts'
 
-export const TICK = 1 / 30
+export { TICK }
 
 export type Active = {
   readonly id: number
@@ -39,6 +40,7 @@ export function uses(c: Cmd): string[] {
     case 'drive': return c.machine === 'wagon' ? ['wagon'] : [c.machine]
     case 'legs': return ['wagon']
     case 'dispense': return ['petra']
+    case 'restock': return [c.machine]
     case 'pour': return ['panama']
     default: return []
   }
@@ -144,6 +146,14 @@ function begin(w: Site, c: Cmd, id: number): Fail | { s: any } {
       if (p.tray) return fail('There is still a brick on the tray')
       return { s: { progress: 0 } }
     }
+    case 'restock': {
+      const m = w[c.machine], at = c.machine === 'petra' ? w.yard?.bricks : w.yard?.mortar
+      if (!m) return fail(`There is no ${c.machine} on this site`)
+      if (!at) return fail('This site has no yard')
+      const off = Math.hypot(m.pose.x - at.x, m.pose.y - at.y)
+      if (off > 300) return fail(`${c.machine} is ${Math.round(off)} mm away from its place in the yard`)
+      return { s: { left: RESTOCK } }
+    }
     case 'pour': {
       const p = w.panama
       if (!p) return fail('There is no panama on this site')
@@ -157,16 +167,45 @@ function begin(w: Site, c: Cmd, id: number): Fail | { s: any } {
   }
 }
 
-/** Speed for the next tick, so that motion ramps up and stops in time. */
-const ramp = (v: number, left: number, max: number, accel: number, dt: number) =>
-  Math.min(v + accel * dt, max, Math.sqrt(2 * accel * Math.max(0, left)) + 1)
+/** Seconds it takes to fill Petra or Panama. */
+const RESTOCK = 60
+/** How long an arm that is stopped short of a collision waits for the way to clear. */
+const PATIENCE = 3
 
-function setTool(d: Draft, arm: ArmId, to: Pose3): string | null {
+const touching = (w: Site) => selfTouch({ pnp: jointsOf(w, 'pnp'), lns: jointsOf(w, 'lns') })
+
+/**
+ * Pisa's interlock. Moves an arm, unless that makes Pisa touch itself: then
+ * the arm stays where it was. Returns what it would have touched.
+ */
+function guarded(w: Site, arm: ArmId, move: () => void): string | null {
+  const js = w.pisa[arm].joints
+  const was = JOINTS.map(j => js[j].pos), before = touching(w)
+  move()
+  if (JOINTS.every((j, i) => js[j].pos === was[i])) return null
+  const hit = touching(w)
+  // One that is already touching, having been put there by hand, may move away.
+  if (!hit || hit.depth <= (before?.depth ?? 0) + 1e-6) return null
+  JOINTS.forEach((j, i) => { js[j] = { ...js[j], pos: was[i], vel: 0 } })
+  return hit.what
+}
+
+/** Keep a stopped arm's command waiting, and give up on it after a while. */
+const hold = (s: any, what: string, dt: number): { s: any } | Fail => {
+  const held = (s?.held ?? 0) + dt
+  return held > PATIENCE ? fail(`Stopped: ${what} would collide`) : { s: { ...s, held } }
+}
+
+function setTool(d: Draft, arm: ArmId, to: Pose3): { fail: string } | { hold: string } | null {
   const js = d.w.pisa[arm].joints
   const r = ik(d.w.pisa.pose, arm, to, jointsOf(d.w, arm), { symmetric: false, keepElbow: true })
-  if (!r.ok) return r.reason
-  for (const j of JOINTS) js[j] = { pos: r.joints[j], target: r.joints[j], vel: 0 }
-  return null
+  if (!r.ok) return fail(r.reason)
+  const what = guarded(d.w, arm, () => {
+    for (const j of JOINTS) js[j] = { pos: r.joints[j], target: r.joints[j], vel: 0 }
+  })
+  if (!what) return null
+  for (const j of JOINTS) js[j].target = js[j].pos
+  return { hold: what }
 }
 
 const NOZZLE = 60
@@ -188,14 +227,44 @@ function lay(d: Draft, from: { x: number; y: number }, to: Pose3, litres: number
   if (m.size.h > 60) squash(m, 60)
 }
 
+/** What the joints did this tick: which have arrived, and which arms were stopped. */
+type Swung = { arrived: Set<string>; stopped: Partial<Record<ArmId, string>> }
+
+/** Move all joints that have a target of their own. They move first, so that both arms' motion is known to be safe. */
+function swing(d: Draft, active: readonly Active[], dt: number): Swung {
+  const out: Swung = { arrived: new Set(), stopped: {} }
+  const speeds = new Map<string, number | undefined>(), taken = new Set<string>()
+  for (const { cmd: c, s, state } of active) {
+    if (state.status !== 'running') continue
+    if (c.type === 'actuate' && s !== DONE) {
+      d.w.pisa[c.machine].joints[c.joint].target = c.to
+      speeds.set(`${c.machine} ${c.joint}`, c.speed)
+    } else if (c.type !== 'setpoint') for (const u of uses(c)) taken.add(u)
+  }
+  for (const arm of ['pnp', 'lns'] as const) {
+    const js = d.w.pisa[arm].joints, there: string[] = []
+    const what = guarded(d.w, arm, () => {
+      for (const j of JOINTS) {
+        const id = `${arm} ${j}`
+        if (!taken.has(id) && driveJoint(js[j], j, speeds.get(id), dt)) there.push(id)
+      }
+    })
+    if (what) out.stopped[arm] = what
+    else for (const id of there) out.arrived.add(id)
+  }
+  return out
+}
+
 /** Advance one command. Returns its new private state, or how it ended. */
-function advance(d: Draft, a: Active, dt: number): { s: any } | { done: true } | Fail {
+function advance(d: Draft, a: Active, dt: number, arms: Swung): { s: any } | { done: true } | Fail {
   const w = d.w, c = a.cmd
   switch (c.type) {
     case 'actuate': {
-      const j = w.pisa[c.machine].joints[c.joint]
-      j.target = c.to
-      return drivenJoint(j, c.joint, c.speed, dt) ? { done: true } : { s: null }
+      const what = arms.stopped[c.machine]
+      if (!what) return arms.arrived.has(`${c.machine} ${c.joint}`) ? { done: true } : { s: null }
+      const r = hold(a.s, what, dt), j = w.pisa[c.machine].joints[c.joint]
+      if ('fail' in r) j.target = j.pos
+      return r
     }
     case 'setpoint':
       w.pisa[c.machine].joints[c.joint].target = c.to
@@ -212,7 +281,7 @@ function advance(d: Draft, a: Active, dt: number): { s: any } | { done: true } |
       if (held && !w.pisa.pnp.vibrating && p.z < s.from.z - 0.1 && stiffMortar(w, { ...w.bricks[held], pose: p }))
         return fail('The mortar is too stiff to press a brick into. Send Cmd.vibrate(pnp, true) first.')
       const bad = setTool(d, c.machine, p)
-      if (bad) return fail(bad)
+      if (bad) return 'fail' in bad ? bad : hold({ ...s, v: 0 }, bad.hold, dt)
       let { laid, owed, last } = s
       if (c.type === 'extrude') {
         const out = Math.min(w.pisa.lns.mortar, c.volume * k - laid)
@@ -229,7 +298,7 @@ function advance(d: Draft, a: Active, dt: number): { s: any } | { done: true } |
         }
         if (k < 1 && w.pisa.lns.mortar <= 1e-6) return fail('The hopper ran empty')
       }
-      return k >= 1 ? { done: true } : { s: { ...s, at, v, laid, owed, last } }
+      return k >= 1 ? { done: true } : { s: { ...s, at, v, laid, owed, last, held: 0 } }
     }
     case 'grip': {
       const g = w.pisa.pnp, b = w.bricks[a.s.brick]
@@ -282,6 +351,13 @@ function advance(d: Draft, a: Active, dt: number): { s: any } | { done: true } |
       p.tray = id
       return { done: true }
     }
+    case 'restock': {
+      const left = a.s.left - dt
+      if (left > 0) return { s: { left } }
+      if (c.machine === 'petra') w.petra!.bays = w.petra!.bays.map(b => ({ ...b, count: PETRA.perBay }))
+      else w.panama!.mortar = PANAMA.capacity
+      return { done: true }
+    }
     case 'pour': {
       const p = w.panama!, h = w.pisa.lns
       const n = Math.min(PANAMA.pourRate * dt, a.s.left, p.mortar, HOPPER.capacity - h.mortar)
@@ -296,26 +372,6 @@ function advance(d: Draft, a: Active, dt: number): { s: any } | { done: true } |
 }
 
 const trayPose = (p: Pose2): Pose3 => ({ ...toSite(p, PETRA.tray), z: PETRA.tray.z, yaw: wrap(p.heading + PETRA.tray.yaw) })
-
-function drivenJoint(j: { pos: number; vel: number; target: number }, name: JointId, speed: number | undefined, dt: number): boolean {
-  const lim = JOINT_LIMITS[name]
-  const left = j.target - j.pos
-  if (Math.abs(left) < 1e-3) {
-    j.pos = j.target
-    j.vel = 0
-    return true
-  }
-  const dir = Math.sign(left)
-  const v = ramp(Math.max(0, j.vel * dir), Math.abs(left), Math.min(lim.speed, speed ?? lim.speed), lim.accel, dt)
-  if (v * dt >= Math.abs(left)) {
-    j.pos = j.target
-    j.vel = 0
-    return true
-  }
-  j.vel = v * dir
-  j.pos += j.vel * dt
-  return false
-}
 
 const TURN = 55
 function advanceDrive(d: Draft, a: Active, dt: number): { s: any } | { done: true } | Fail {
@@ -335,6 +391,7 @@ function advanceDrive(d: Draft, a: Active, dt: number): { s: any } | { done: tru
     return false
   }
   m.speed = 0
+  m.driving = c.to
   if (s.phase === 0 && (!s.dist || turn(s.travel))) s.phase = 1
   else if (s.phase === 1) {
     s.v = ramp(s.v, s.dist - s.at, c.speed ?? 550, 600, dt)
@@ -347,13 +404,17 @@ function advanceDrive(d: Draft, a: Active, dt: number): { s: any } | { done: tru
       s.phase = 2
       s.v = 0
     }
-  } else if (s.phase === 2 && turn(s.to.heading)) return { done: true }
+  } else if (s.phase === 2 && turn(s.to.heading)) {
+    m.driving = null
+    return { done: true }
+  }
   for (const [name, o] of [['pisa', w.pisa], ['petra', w.petra], ['panama', w.panama]] as const)
     if (o && o !== m) {
       const hit = overlap(machineRect(m.pose), machineRect(o.pose))
       // Already touching (moved there by hand): it may still drive away.
       if (!hit || hit.depth <= (overlap(was, machineRect(o.pose))?.depth ?? 0) + 1e-6) continue
       m.speed = 0
+      m.driving = null
       m.pose = a.s.last ?? a.s.start
       return fail(`Stopped: ${c.machine} would hit ${name}`)
     }
@@ -373,23 +434,20 @@ export function send(w: Site, active: readonly Active[], id: number, cmd: Cmd, n
   return 'fail' in r ? { ...base, state: { status: 'failed', error: r.fail } } : { ...base, s: r.s, state: { status: 'running' } }
 }
 
-export function tick(prev: Site, active: readonly Active[], now: number): { world: Site; active: Active[] } {
+export function tick(prev: Site, active: readonly Active[], now: number): { world: Site; active: Active[]; rested: string[] } {
   const d = new Draft(prev), dt = TICK
   const { pisa } = d.w
   pisa.lns.flow = 0
   const before = [prev.pisa.pose, prev.petra?.pose, prev.panama?.pose]
-  const busy = new Set(active.filter(a => a.state.status === 'running').flatMap(a => uses(a.cmd)))
+  const arms = swing(d, active, dt)
   const next = active.map((a): Active => {
     if (a.state.status !== 'running') return a
     if (a.s === DONE) return now + dt - a.startedAt >= a.minDuration ? { ...a, state: OK } : a
-    const r = advance(d, a, dt)
+    const r = advance(d, a, dt, arms)
     if ('fail' in r) return { ...a, state: { status: 'failed', error: r.fail } }
     if ('s' in r) return { ...a, s: r.s }
     return now + dt - a.startedAt >= a.minDuration - 1e-9 ? { ...a, s: DONE, state: OK } : { ...a, s: DONE }
   })
-  // Joints given a setpoint keep travelling after the command has returned.
-  for (const arm of ['pnp', 'lns'] as const) for (const j of JOINTS)
-    if (!busy.has(`${arm} ${j}`)) drivenJoint(pisa[arm].joints[j], j, undefined, dt)
 
   if (pisa.pnp.holding) Object.assign(d.brick(pisa.pnp.holding).pose, fk(pisa.pose, 'pnp', jointsOf(d.w, 'pnp')).tool)
   if (d.w.petra?.tray) Object.assign(d.brick(d.w.petra.tray).pose, trayPose(d.w.petra.pose))
@@ -398,20 +456,21 @@ export function tick(prev: Site, active: readonly Active[], now: number): { worl
   const moving = [d.w.pisa.pose, d.w.petra?.pose, d.w.panama?.pose].filter((p, i) => p && p !== before[i] && (p.x !== before[i]!.x || p.y !== before[i]!.y || p.heading !== before[i]!.heading)) as Pose2[]
   physics(d, dt, moving)
   d.w.time = now + dt
-  return { world: d.w, active: next }
+  return { world: d.w, active: next, rested: d.rested }
 }
 
 /** Stop everything where it is. */
 export function halt(w: Site): Site {
   const d = new Draft(w)
   d.w.pisa.speed = 0
+  d.w.pisa.driving = null
   d.w.pisa.lns.flow = 0
   for (const arm of ['pnp', 'lns'] as const) {
     d.w.pisa[arm].vibrating = false
     for (const j of JOINTS) d.w.pisa[arm].joints[j] = { ...d.w.pisa[arm].joints[j], target: d.w.pisa[arm].joints[j].pos, vel: 0 }
   }
-  if (d.w.petra) { d.w.petra.speed = 0; d.w.petra.dispense = null }
-  if (d.w.panama) { d.w.panama.speed = 0; d.w.panama.pouring = false }
+  if (d.w.petra) { d.w.petra.speed = 0; d.w.petra.driving = null; d.w.petra.dispense = null }
+  if (d.w.panama) { d.w.panama.speed = 0; d.w.panama.driving = null; d.w.panama.pouring = false }
   return d.w
 }
 

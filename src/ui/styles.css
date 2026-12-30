@@ -225,6 +225,12 @@ button.chip[data-pressed] { border-color: var(--c); }
 .track-thumb { width: 3px; height: 22px; background: #fff; border-radius: 1px; }
 .track-thumb:has(:focus-visible) { outline: 2px solid var(--focus); outline-offset: 2px; }
 .timeline-info { width: 400px; flex: none; display: flex; align-items: center; justify-content: flex-end; gap: 10px; white-space: pre; font-size: 12px; }
+.simulate { display: flex; align-items: center; gap: 2px; flex: none; }
+.simulate .button { width: 118px; justify-content: center; }
+.limits { padding: 12px; display: grid; gap: 8px; }
+.limits h2 { margin-bottom: 4px; }
+.limit label { display: flex; align-items: center; justify-content: space-between; gap: 24px; }
+.limit input { width: 64px; height: 26px; margin-right: 4px; padding: 0 7px; text-align: right; border: 1px solid #33429a; border-radius: 3px; background: var(--panel); font: 12px var(--mono); }
 @media (max-width: 1100px) { .timeline-info { width: 330px; } .timeline-info b { display: none; } }
 
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; animation-duration: 1ms !important; } }

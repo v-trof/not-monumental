@@ -12,7 +12,20 @@ bun test tests   # headless: plans build whole walls, get interrupted, travel in
 ```
 
 Open `04-build-a-wall.ts`, press Ctrl+Enter. Then stop it, knock a few bricks
-off, change `courses`, and run it again.
+off, change `height`, and run it again.
+
+`05-whole-fleet.ts` is a small house and takes hours of robot time. "Simulate
+all", next to the timeline, runs on as fast as it can until the plan ends, a
+number of simulated hours is over, or no brick has been placed for a while.
+Afterwards the whole build is on the timeline.
+
+## Walls
+
+`wallSegment({ from, to, height })` is one straight wall with a target height.
+The robots stay on its right. `defineSite({ walls: [...] })` takes one or more:
+with `corners` their ends interlock, `openings` leaves out doors and windows,
+and `gable` carries on above the target height. There are no lintels, so an
+opening goes up to the top of its wall.
 
 ## Plans
 
@@ -34,6 +47,7 @@ A file exports the plan as `default`, and optionally its starting `site`.
 |---|---|
 | `src/core/plan.ts` | The DSL. Imported by plans as `@nm/plan`. |
 | `src/core/site.ts`, `robot.ts` | World, commands, wall designs, kinematics. `@nm/site`. Millimetres, degrees, litres. |
+| `src/core/clearance.ts`, `route.ts` | Whether Pisa touches itself; ways past the other crane and around the walls. |
 | `src/engine/interp.ts` | Interpreter: an immutable execution tree and a `step` function. |
 | `src/engine/sim.ts`, `physics.ts` | Mock robots and very simple physics, 30 ticks per second. |
 | `src/engine/engine.ts` | History, seeking, stepping, breakpoints, branching. |
@@ -44,7 +58,7 @@ A file exports the plan as `default`, and optionally its starting `site`.
 
 Every tick is a pure function of the state before it. Going back is picking an
 older state, and continuing from there drops what came after. States older than
-a minute are thinned to one per second and the rest recomputed when needed, so
+a minute are thinned to one per second or fewer, and the rest recomputed when needed, so
 plans should not read clocks or other outside state (`Math.random` is seeded).
 
 ## The robots
@@ -52,7 +66,11 @@ plans should not read clocks or other outside state (`Math.random` is seeded).
 - **Pisa** lays bricks. Two cranes on one wagon, `pnp` (pick and place) and
   `lns` (lick and stick, the mortar hopper), each with `lift`, `swing`, `elbow`
   and `wrist`. It drives with its levelling legs up and works with them down.
+  An interlock stops a crane before it touches the other one, a mast or the
+  wagon. Its command waits, and fails if the way does not clear in 3 seconds.
 - **Petra** carries eight bays of bricks and puts one on its tray on request.
 - **Panama** carries mortar and pours it into Pisa's hopper.
+
+Both go to the yard to be filled up (`Cmd.restock`).
 
 Dimensions are estimates from photos.

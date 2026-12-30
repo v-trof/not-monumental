@@ -1,11 +1,14 @@
 import { Button } from '@base-ui/react/button'
+import { NumberField } from '@base-ui/react/number-field'
+import { Popover } from '@base-ui/react/popover'
 import { Slider } from '@base-ui/react/slider'
 import { Tooltip } from '@base-ui/react/tooltip'
-import { ChevronFirst, ChevronLast } from 'lucide-react'
+import { ChevronFirst, ChevronLast, FastForward, Pause, SlidersHorizontal } from 'lucide-react'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import type { TimelineMark } from '../engine/protocol.ts'
-import { IconButton, clock, duration } from './kit.tsx'
-import { TICKS_PER_SECOND, client } from './session.ts'
+import { isPlaced } from '../core/site.ts'
+import type { Limits, TimelineMark } from '../engine/protocol.ts'
+import { Icon, IconButton, Tip, clock, duration } from './kit.tsx'
+import { TICKS_PER_SECOND, client, entry, limits, simulateAll, slowFrame } from './session.ts'
 import { shallow, useSelect, useStore } from './store.ts'
 
 const COLORS = { run: '#ffffff', brick: '#7f93e8', fail: '#ff7fa8', done: '#6fe0b0' }
@@ -31,6 +34,7 @@ export function Timeline() {
   const first = f?.first ?? 0, last = f?.last ?? 0, span = Math.max(1, last - first)
   const tick = drag ?? f?.tick ?? 0
   const past = !!f && f.tick < last
+  const simulating = useSelect(client.frame, f => !!f?.simulating)
 
   useEffect(() => {
     const ro = new ResizeObserver(([e]) => setWidth(e.contentRect.width))
@@ -96,8 +100,51 @@ export function Timeline() {
             <span><b>In the past.</b> Resuming discards the later {duration((last - tick) / TICKS_PER_SECOND)}.</span>
             <Button className="button" onClick={() => client.send({ type: 'resume' })}>Resume from here</Button>
           </>
-        ) : <span className="mono">{f ? `${clock(tick / TICKS_PER_SECOND)}  tick ${tick}` : 'No history yet'}</span>}
+        ) : simulating ? <Progress /> : <span className="mono">{f ? `${clock(tick / TICKS_PER_SECOND)}  tick ${tick}` : 'No history yet'}</span>}
       </div>
+      <SimulateAll simulating={simulating} />
     </footer>
+  )
+}
+
+/** How far a simulation has come. */
+function Progress() {
+  const text = useSelect(slowFrame, f => {
+    if (!f) return ''
+    const { slots } = f.world.wall
+    return `${slots.reduce((n, s) => n + (isPlaced(f.world, s) ? 1 : 0), 0)} / ${slots.length} bricks  ${clock(f.tick / TICKS_PER_SECOND)}`
+  })
+  return <span className="mono">{text}</span>
+}
+
+function SimulateAll({ simulating }: { simulating: boolean }) {
+  const e = useStore(entry), l = useStore(limits)
+  const field = (key: keyof Limits, label: string) => (
+    <NumberField.Root className="limit" value={l[key]} min={0.05} max={1000} step={key === 'hours' ? 1 : 0.1} onValueChange={v => v && limits.set({ ...limits.get(), [key]: v })}>
+      <label>{label}<span><NumberField.Input /> h</span></label>
+    </NumberField.Root>
+  )
+  return (
+    <div className="simulate">
+      {simulating
+        ? <Button className="button" onClick={() => client.send({ type: 'pause' })}><Icon of={Pause} />Pause</Button>
+        : (
+          <Tip side="top" text="Run to the end of the plan as fast as possible">
+            <Button className="button" disabled={!e} focusableWhenDisabled onClick={simulateAll}><Icon of={FastForward} />Simulate all</Button>
+          </Tip>
+        )}
+      <Popover.Root>
+        <Popover.Trigger className="icon-button" aria-label="Simulation limits"><Icon of={SlidersHorizontal} /></Popover.Trigger>
+        <Popover.Portal>
+          <Popover.Positioner side="top" align="end" sideOffset={8} className="layer">
+            <Popover.Popup className="popup limits">
+              <Popover.Title>Stop simulating after</Popover.Title>
+              {field('hours', 'In total')}
+              {field('idleHours', 'No brick placed for')}
+            </Popover.Popup>
+          </Popover.Positioner>
+        </Popover.Portal>
+      </Popover.Root>
+    </div>
   )
 }

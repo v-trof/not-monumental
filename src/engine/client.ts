@@ -47,7 +47,7 @@ export class EngineClient {
       const m = e.data
       if (m.type === 'pong') this.unanswered = 0
       else if (m.type === 'frame') this.frame.set(m.frame)
-      else if (m.type === 'trace') this.trace.set(m.trace)
+      else if (m.type === 'trace') this.trace.set({ tree: m.tree, log: [...this.trace.get().log.slice(0, m.from), ...m.entries] })
       else if (m.type === 'marks') this.marks.set(m.marks)
       else if (m.type === 'build-error') this.buildError.set({ message: m.message, loc: m.loc })
     }

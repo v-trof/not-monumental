@@ -12,6 +12,7 @@ import { PanamaModel } from './panama.ts'
 import { Pool, RAD } from './parts.ts'
 import { PetraModel } from './petra.ts'
 import { PisaModel } from './pisa.ts'
+import { yardModel } from './yard.ts'
 
 export type ViewPreset = 'fit' | 'front' | 'top'
 
@@ -78,6 +79,8 @@ export class Stage {
   private pisa: PisaModel
   private petra: PetraModel | null = null
   private panama: PanamaModel | null = null
+  private yard: THREE.Group | null = null
+  private yardKey = ''
   private bricks: Pool
   private lumps: Pool
   private brickIds: string[] = []
@@ -295,8 +298,10 @@ export class Stage {
       for (const x of [-r, r]) for (const y of [-r, r]) out.push(toWorld(p.x + x, p.y + y, 0), toWorld(p.x + x, p.y + y, h))
     }
     around(w.pisa.pose, 600, 2650)
-    if (w.petra) around(w.petra.pose, 600, 1150)
-    if (w.panama) around(w.panama.pose, 600, 1350)
+    // Not the ones that are off to the yard.
+    const here = (p: { x: number; y: number }) => Math.hypot(p.x - w.pisa.pose.x, p.y - w.pisa.pose.y) < 4000
+    if (w.petra && here(w.petra.pose)) around(w.petra.pose, 600, 1150)
+    if (w.panama && here(w.panama.pose)) around(w.panama.pose, 600, 1350)
     return out
   }
 
@@ -430,6 +435,7 @@ export class Stage {
       this.panama.update(v.panama, clock, v.panama.pouring ? landing(v) : 0)
     }
     if (this.panama) this.panama.group.visible = !!v.panama
+    this.applyYard(b)
     this.applyBricks(a, b, t)
     this.applyMortar(a, b, t)
 
@@ -450,6 +456,19 @@ export class Stage {
       cam.left = cam.bottom = -4.6; cam.right = cam.top = 4.6; cam.near = 1; cam.far = 17
       cam.updateProjectionMatrix()
     }
+  }
+
+  private applyYard({ yard }: Site) {
+    const key = yard ? JSON.stringify(yard) : ''
+    if (key === this.yardKey) return
+    this.yardKey = key
+    if (this.yard) {
+      this.root.remove(this.yard)
+      // The brick shape and all materials are shared.
+      this.yard.traverse(o => { if (o instanceof THREE.InstancedMesh) o.dispose(); else if (o instanceof THREE.Mesh) o.geometry.dispose() })
+    }
+    this.yard = yard && yardModel(this.mats, this.brickGeo, yard)
+    if (this.yard) this.root.add(this.yard)
   }
 
   private applyBricks(a: Site, b: Site, t: number) {

@@ -6,7 +6,7 @@
 import { StrictMode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { PETRA, toSite } from '../core/robot.ts'
-import { defineSite, fk, ik, jointsOf, stretcherBond, toolPose, type ArmId, type Brick, type Pose3, type Site } from '../core/site.ts'
+import { defineSite, fk, ik, jointsOf, wallSegment, toolPose, type ArmId, type Brick, type Pose3, type Site } from '../core/site.ts'
 import { EngineClient, Store } from '../engine/client.ts'
 import type { Frame, ToWorker } from '../engine/protocol.ts'
 import { SiteView } from './SiteView.tsx'
@@ -15,9 +15,9 @@ const query = new URLSearchParams(location.search)
 const frozen = query.has('t') ? Number(query.get('t')) : null
 const many = query.has('many')
 
-const wall = stretcherBond({ length: many ? 6600 : 2640, courses: many ? 14 : 9, color: (c, i) => c === 3 ? 'dark' : (i + c) % 7 === 0 ? 'buff' : 'red' })
+const wall = wallSegment({ from: { x: 0, y: 0 }, to: { x: many ? 6600 : 2640, y: 0 }, height: many ? 840 : 540, color: ({ course: c, index: i }) => c === 3 ? 'dark' : (i + c) % 7 === 0 ? 'buff' : 'red' })
 const site: Site = defineSite({
-  wall, pisa: { x: 900, y: -900, heading: 0 }, hopper: 8,
+  walls: [wall], pisa: { x: 900, y: -900, heading: 0 }, hopper: 8,
   depots: [{ at: { x: -600, y: -500 }, bricks: 16 }],
   petra: { pose: { x: 2600, y: -1500, heading: 160 }, bays: Array.from({ length: 8 }, (_, i) => ({ color: i === 2 ? 'dark' as const : i === 5 ? 'buff' as const : 'red' as const, count: 16 - i, half: i === 3 })) },
   panama: { pose: { x: -900, y: -1700, heading: 20 }, mortar: 60 },
@@ -84,7 +84,7 @@ const send = (m: ToWorker) => {
 const step = () => {
   tick++
   pose(frozen ?? tick / 30)
-  frame.set({ tick, lastTick: tick, firstTick: 0, status: 'running', runId: 1, speed: 1, world: structuredClone(site), active: [] })
+  frame.set({ tick, lastTick: tick, firstTick: 0, status: 'running', lastStatus: 'running', runId: 1, speed: 1, simulating: false, world: structuredClone(site), active: [] })
 }
 let client: Pick<EngineClient, 'frame' | 'send'> = { frame, send }
 const entry = query.get('engine')

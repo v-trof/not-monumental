@@ -6,6 +6,7 @@
  */
 import type { Brick, Mortar, Pose2, Pose3, Site, Size } from '../core/site.ts'
 import { WAGON } from '../core/robot.ts'
+import { inside, overlap, rect, type Rect } from '../core/geometry.ts'
 
 const G = 9810
 /** Overlaps smaller than this are contact, not collision. */
@@ -15,13 +16,18 @@ const rad = Math.PI / 180
 /** Mutable copy of the world for one tick. Untouched entities stay shared with the previous tick. */
 export class Draft {
   readonly w: Site
+  readonly before: Site
   private ownBricks = false
   private ownMortar = false
-  private fresh = new Set<string>()
+  /** Ids of everything that was touched this tick. */
+  readonly fresh = new Set<string>()
+  /** Bricks that came to rest this tick. */
+  readonly rested: string[] = []
   /** Something moved, so what rested on it must be checked. */
   disturbed = false
 
   constructor(prev: Site) {
+    this.before = prev
     this.w = { ...prev, pisa: structuredClone(prev.pisa), petra: prev.petra && { ...prev.petra }, panama: prev.panama && { ...prev.panama } }
   }
   brick(id: string): Brick {
@@ -73,41 +79,20 @@ export class Draft {
   }
 }
 
-type Rect = { x: number; y: number; yaw: number; l: number; w: number }
-const rect = (o: { pose: Pose3; size: Size }): Rect => ({ x: o.pose.x, y: o.pose.y, yaw: o.pose.yaw, l: o.size.l, w: o.size.w })
 export const machineRect = (p: Pose2): Rect => ({ x: p.x, y: p.y, yaw: p.heading, l: WAGON.length, w: WAGON.width })
 
-/** Overlap of two turned rectangles: the shortest push that moves `a` out of `b`, or null. */
-export function overlap(a: Rect, b: Rect): { nx: number; ny: number; depth: number } | null {
-  const dx = a.x - b.x, dy = a.y - b.y
-  const reach = (Math.hypot(a.l, a.w) + Math.hypot(b.l, b.w)) / 2
-  if (dx * dx + dy * dy > reach * reach) return null
-  const ca = Math.cos(a.yaw * rad), sa = Math.sin(a.yaw * rad), cb = Math.cos(b.yaw * rad), sb = Math.sin(b.yaw * rad)
-  let best: { nx: number; ny: number; depth: number } | null = null
-  for (const [ux, uy] of [[ca, sa], [-sa, ca], [cb, sb], [-sb, cb]]) {
-    const ra = (Math.abs(ux * ca + uy * sa) * a.l + Math.abs(-ux * sa + uy * ca) * a.w) / 2
-    const rb = (Math.abs(ux * cb + uy * sb) * b.l + Math.abs(-ux * sb + uy * cb) * b.w) / 2
-    const d = dx * ux + dy * uy
-    const depth = ra + rb - Math.abs(d)
-    if (depth <= 0) return null
-    if (!best || depth < best.depth - 1e-6) best = { nx: d < 0 ? -ux : ux, ny: d < 0 ? -uy : uy, depth }
-  }
-  return best
-}
-
-const inside = (r: Rect, x: number, y: number) => {
-  const c = Math.cos(r.yaw * rad), s = Math.sin(r.yaw * rad), dx = x - r.x, dy = y - r.y
-  return Math.abs(c * dx + s * dy) <= r.l / 2 && Math.abs(-s * dx + c * dy) <= r.w / 2
-}
-
 const top = (o: { pose: Pose3; size: Size }) => o.pose.z + o.size.h
+
+/** Certainly apart: a cheap test before looking closely. Nothing on a site is longer than this. */
+const FAR = 320
+const far = (a: { pose: Pose3 }, b: { pose: Pose3 }) => Math.abs(a.pose.x - b.pose.x) > FAR || Math.abs(a.pose.y - b.pose.y) > FAR
 
 /** Wake bricks resting on or touching the given box. */
 function wakeAbove(d: Draft, b: { id?: string; pose: Pose3; size: Size }) {
   const r = rect(b)
   for (const k in d.w.bricks) {
     const o = d.w.bricks[k]
-    if (!o.asleep || o.heldBy || o.id === b.id) continue
+    if (!o.asleep || o.heldBy || o.id === b.id || far(o, b)) continue
     if (o.pose.z < b.pose.z + 1 || o.pose.z > top(b) + 25) continue
     if (overlap(rect(o), r)) d.brick(k).asleep = false
   }
@@ -120,7 +105,7 @@ function support(d: Draft, b: Brick, from: number) {
   let z = 0, away = { nx: 0, ny: 0 }
   for (const k in d.w.bricks) {
     const o = d.w.bricks[k]
-    if (o.id === b.id || o.heldBy) continue
+    if (o.id === b.id || o.heldBy || far(o, b)) continue
     const t = top(o)
     if (t > from + 12 || t <= z - 3) continue
     const hit = overlap(r, rect(o))
@@ -131,6 +116,7 @@ function support(d: Draft, b: Brick, from: number) {
   }
   for (const k in d.w.mortar) {
     const m = d.w.mortar[k]
+    if (far(m, b)) continue
     const t = top(m)
     if (t > from + 6 || t <= z - 3) continue
     const hit = overlap(r, rect(m))
@@ -172,12 +158,32 @@ export function squash(m: Mortar, h: number) {
   m.size = { l: l + a, w: w + 4 * a, h }
 }
 
+const SQUARE = 400
+const lumpSquares = new WeakMap<Site['mortar'], Map<string, string[]>>()
+/** Ids of the lumps around a point. Mortar changes far less often than bricks move, so this is worth looking up. */
+function lumpsNear(mortar: Site['mortar'], x: number, y: number): string[] {
+  let map = lumpSquares.get(mortar)
+  if (!map) {
+    map = new Map()
+    for (const k in mortar) {
+      const p = mortar[k].pose, q = `${Math.floor(p.x / SQUARE)} ${Math.floor(p.y / SQUARE)}`, list = map.get(q)
+      if (list) list.push(k)
+      else map.set(q, [k])
+    }
+    lumpSquares.set(mortar, map)
+  }
+  const out: string[] = [], i = Math.floor(x / SQUARE), j = Math.floor(y / SQUARE)
+  for (let a = i - 1; a <= i + 1; a++) for (let b = j - 1; b <= j + 1; b++) out.push(...(map.get(`${a} ${b}`) ?? []))
+  return out
+}
+
 /** Mortar yields to a brick: from above it is squashed, from the side it is squeezed up. */
 function pressMortar(d: Draft, b: Brick, vibrating: boolean) {
   const r = rect(b)
-  for (const k in d.w.mortar) {
+  // What was laid this very tick is not in the way of a brick yet.
+  for (const k of lumpsNear(d.before.mortar, b.pose.x, b.pose.y)) {
     const m = d.w.mortar[k]
-    if (top(m) <= b.pose.z + 0.2 || m.pose.z >= top(b)) continue
+    if (!m || far(m, b) || top(m) <= b.pose.z + 0.2 || m.pose.z >= top(b)) continue
     const hit = overlap(rect(m), r)
     if (!hit || hit.depth < 1) continue
     const room = b.pose.z - m.pose.z
@@ -218,7 +224,7 @@ export function stiffMortar(w: Site, b: Brick): boolean {
   const r = rect(b)
   for (const k in w.mortar) {
     const m = w.mortar[k]
-    if (m.bedded || top(m) <= b.pose.z + 6 || m.pose.z >= b.pose.z) continue
+    if (m.bedded || far(m, b) || top(m) <= b.pose.z + 6 || m.pose.z >= b.pose.z) continue
     if (inside(r, m.pose.x, m.pose.y)) return true
   }
   return false
@@ -229,7 +235,7 @@ const mass = (b: Brick, w: Site) => {
   // Bedded in mortar: it takes more to move it.
   if (b.asleep) for (const k in w.mortar) {
     const m = w.mortar[k]
-    if (m.bedded && Math.abs(top(m) - b.pose.z) < 3 && inside(rect(b), m.pose.x, m.pose.y)) return 6
+    if (m.bedded && !far(m, b) && Math.abs(top(m) - b.pose.z) < 3 && inside(rect(b), m.pose.x, m.pose.y)) return 6
   }
   return 1
 }
@@ -254,7 +260,7 @@ function collide(d: Draft, movers: string[], dt: number) {
     const id = queue[n]
     for (const k in d.w.bricks) {
       const a = d.w.bricks[id], b = d.w.bricks[k]
-      if (k === id || (a.heldBy && b.heldBy)) continue
+      if (k === id || (a.heldBy && b.heldBy) || far(a, b)) continue
       const dz = Math.min(top(a), top(b)) - Math.max(a.pose.z, b.pose.z)
       if (dz <= 3) continue
       const hit = overlap(rect(a), rect(b))
@@ -280,15 +286,53 @@ function collide(d: Draft, movers: string[], dt: number) {
   }
 }
 
-/** Let mortar drop onto whatever is under it now. */
-function settleMortar(d: Draft) {
+/** Once a brick lies still, the lumps in the joint under it are one bed. */
+function joinBed(d: Draft, b: Brick) {
+  const r = rect(b), c = Math.cos(r.yaw * rad), s = Math.sin(r.yaw * rad)
+  const bed: Mortar[] = []
   for (const k in d.w.mortar) {
     const m = d.w.mortar[k]
+    if (m.bedded && Math.abs(top(m) - b.pose.z) < 3 && inside(r, m.pose.x, m.pose.y)) bed.push(m)
+  }
+  if (bed.length < 2) return
+  let from = Infinity, to = -Infinity, across = 0, volume = 0
+  for (const m of bed) {
+    const dx = m.pose.x - r.x, dy = m.pose.y - r.y, at = c * dx + s * dy, half = stretch(m, r.yaw) / 2
+    from = Math.min(from, at - half); to = Math.max(to, at + half)
+    across += (-s * dx + c * dy) * m.volume
+    volume += m.volume
+  }
+  from = Math.max(from, -r.l / 2); to = Math.min(to, r.l / 2)
+  const l = to - from, mid = (from + to) / 2, off = across / volume, h = b.pose.z - bed[0].pose.z
+  if (l < 10 || h < 1) return
+  const one = d.lump(bed[0].id)
+  for (const m of bed.slice(1)) d.dropLump(m.id)
+  one.volume = volume
+  one.pose = { x: r.x + c * mid - s * off, y: r.y + s * mid + c * off, z: bed[0].pose.z, yaw: r.yaw }
+  one.size = { l, w: (volume * 1e6) / (l * h), h }
+}
+/** How far a lump stretches in a direction. */
+const stretch = (m: Mortar, yaw: number) => {
+  const a = (m.pose.yaw - yaw) * rad
+  return Math.abs(Math.cos(a)) * m.size.l + Math.abs(Math.sin(a)) * m.size.w
+}
+
+/** Let mortar drop onto whatever is under it now. */
+function settleMortar(d: Draft) {
+  // Bricks by the square of ground they are on: a lump lies on one in its own square or the next.
+  const squares = new Map<number, Brick[]>(), at = (x: number, y: number) => Math.floor(x / 250) * 100_003 + Math.floor(y / 250)
+  for (const j in d.w.bricks) {
+    const b = d.w.bricks[j], q = at(b.pose.x, b.pose.y), list = squares.get(q)
+    if (b.heldBy) continue
+    if (list) list.push(b)
+    else squares.set(q, [b])
+  }
+  for (const k in d.w.mortar) {
+    const m = d.w.mortar[k], { x, y } = m.pose
     let z = 0
-    for (const j in d.w.bricks) {
-      const b = d.w.bricks[j]
+    for (const q of new Set([at(x - 125, y - 125), at(x + 125, y - 125), at(x - 125, y + 125), at(x + 125, y + 125)])) for (const b of squares.get(q) ?? []) {
       const t = top(b)
-      if (!b.heldBy && t <= m.pose.z + 6 && t > z && inside(rect(b), m.pose.x, m.pose.y)) z = t
+      if (t <= m.pose.z + 6 && t > z && inside(rect(b), x, y)) z = t
     }
     if (m.pose.z > z + 0.5) {
       const l = d.lump(k)
@@ -307,16 +351,19 @@ export function surfaceAt(w: Site, x: number, y: number, below: number): number 
   return z
 }
 
+const awake = new WeakMap<Site['bricks'], string[]>()
+/** Ids of the bricks that are held by Pisa or not at rest. Most never move again, so do not look at them all each tick. */
+function restless(d: Draft): string[] {
+  const { bricks } = d.w, before = awake.get(d.before.bricks)
+  const ids = before ? [...new Set([...before, ...d.fresh])] : Object.keys(bricks)
+  // Always in the same order, so that recomputing history gives the same result.
+  return ids.filter(k => bricks[k] && (bricks[k].heldBy ? bricks[k].heldBy === 'pnp' : !bricks[k].asleep)).sort()
+}
+
 export function physics(d: Draft, dt: number, movingMachines: Pose2[]) {
   // Held bricks push mortar and other bricks.
-  const movers: string[] = []
-  for (const k in d.w.bricks) {
-    const b = d.w.bricks[k]
-    if (b.heldBy === 'pnp') {
-      pressMortar(d, b, d.w.pisa.pnp.vibrating)
-      movers.push(k)
-    } else if (!b.heldBy && !b.asleep) movers.push(k)
-  }
+  const movers = restless(d)
+  for (const k of movers) if (d.w.bricks[k].heldBy) pressMortar(d, d.w.bricks[k], d.w.pisa.pnp.vibrating)
   // Wagons shove whatever is on the ground.
   for (const m of movingMachines) {
     const r = machineRect(m)
@@ -352,6 +399,8 @@ export function physics(d: Draft, dt: number, movingMachines: Pose2[]) {
         if (v < 5) {
           b.vel = { x: 0, y: 0, z: 0 }
           b.asleep = true
+          joinBed(d, b)
+          d.rested.push(k)
         }
       }
     }
@@ -359,7 +408,19 @@ export function physics(d: Draft, dt: number, movingMachines: Pose2[]) {
     b.pose.z = z
   }
   collide(d, movers, dt)
+  // Bricks that lean on each other push back and forth for ever without getting anywhere: they are wedged.
+  for (const k of movers) {
+    const b = d.w.bricks[k], was = d.before.bricks[k]
+    if (b.heldBy || b.asleep || !was || was.asleep || was.heldBy) continue
+    if (Math.abs(b.pose.x - was.pose.x) + Math.abs(b.pose.y - was.pose.y) + Math.abs(b.pose.z - was.pose.z) > 0.1) continue
+    const mine = d.brick(k)
+    mine.vel = { x: 0, y: 0, z: 0 }
+    mine.asleep = true
+    joinBed(d, mine)
+    d.rested.push(k)
+  }
   if (d.disturbed) settleMortar(d)
+  awake.set(d.w.bricks, restless(d))
 }
 
 /** Call when a brick leaves its place, so what it carried falls. */

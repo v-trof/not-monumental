@@ -56,8 +56,11 @@ export function Pick<T>({ label, value, options, onChange, className = '' }: Pic
   )
 }
 
-/** 93.4 -> `1:33.4` */
-export const clock = (s: number) => `${Math.floor(s / 60)}:${(Math.floor((s % 60) * 10) / 10).toFixed(1).padStart(4, '0')}`
+/** 93.4 -> `1:33.4`, and 7293.4 -> `2:01:33` */
+export const clock = (s: number) => {
+  const min = Math.floor(s / 60), two = (n: number) => String(Math.floor(n)).padStart(2, '0')
+  return min < 60 ? `${min}:${(Math.floor((s % 60) * 10) / 10).toFixed(1).padStart(4, '0')}` : `${Math.floor(min / 60)}:${two(min % 60)}:${two(s % 60)}`
+}
 /** Seconds as a short duration: `820ms`, `4.2s`, `2m 05s`. */
 export const duration = (s: number) =>
-  s < 1 ? `${Math.round(s * 1000)}ms` : s < 60 ? `${s.toFixed(1)}s` : `${Math.floor(s / 60)}m ${String(Math.floor(s % 60)).padStart(2, '0')}s`
+  s < 1 ? `${Math.round(s * 1000)}ms` : s < 60 ? `${s.toFixed(1)}s` : s >= 3600 ? `${Math.floor(s / 3600)}h ${String(Math.floor((s % 3600) / 60)).padStart(2, '0')}m` : `${Math.floor(s / 60)}m ${String(Math.floor(s % 60)).padStart(2, '0')}s`

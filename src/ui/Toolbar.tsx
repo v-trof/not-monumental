@@ -23,7 +23,7 @@ export function Toolbar() {
         onChange={v => pinned.set(v || null)}
       />
       <Tip text={<>Run from the start of the plan<kbd>Ctrl Enter</kbd></>}>
-        <Button className="run" onClick={run} disabled={!e} focusableWhenDisabled><Icon of={Play} />Run</Button>
+        <Button className="run" onClick={() => run()} disabled={!e} focusableWhenDisabled><Icon of={Play} />Run</Button>
       </Tip>
       <div className="group">
         <IconButton icon={StepBack} label="Previous command" keys="Shift F10" disabled={!f.any} onClick={() => step(-1)} />
