@@ -211,3 +211,139 @@ describe('physics', () => {
     expect(Math.min(...Object.values(e.world.bricks).filter(b => b.pose.y > -50).map(b => b.pose.z))).toBeLessThan(15)
   })
 })
+
+describe('odd orders', () => {
+  test('two breakpoints in one tick both stop once', () => {
+    const e = new Engine()
+    e.setBreakpoints([{ file: 't.ts', line: 4 }, { file: 't.ts', line: 5 }])
+    e.run(build('t.ts', plan(`seq(\nret(1),\nret(2),\ncmd(Cmd.say('x')))`)), 'fresh')
+    const stops = []
+    for (let i = 0; i < 4 && go(e).status === 'paused'; i++) { stops.push(e.state.message); e.resume() }
+    expect(stops).toEqual(['Breakpoint at t.ts:4', 'Breakpoint at t.ts:5'])
+  })
+  test('a paused robot holds still while a brick falls', () => {
+    const e = run('t.ts', plan(`cmd(Cmd.actuate(pnp, 'lift', 1700, 50))`))
+    go(e, 1)
+    e.pause()
+    const at = lift(e), tick = e.state.tick
+    e.knock(Object.keys(e.world.bricks)[0], { x: 0, y: -300, z: 300 })
+    while (e.live) e.advance()
+    expect(e.state.tick).toBeGreaterThan(tick)
+    expect(lift(e)).toBe(at)
+    e.resume()
+    expect(go(e).status).toBe('done')
+  })
+  test('a cancelled joint stops though its arm is busy', () => {
+    const e = run('t.ts', plan(`par(until(s => s.pisa.pnp.joints.lift.pos > 1000, cmd(Cmd.actuate(pnp, 'lift', 1700))), cmd(Cmd.actuate(pnp, 'swing', 200, 40)))`))
+    go(e)
+    expect(lift(e)).toBeLessThan(1100)
+  })
+  test('the log follows a run that is replaced, and a branch from the tick of a cancel', () => {
+    const e = run('t.ts', plan(`race(sleep(sec(1)), cmd(Cmd.actuate(pnp, 'lift', 1700, 50)))`))
+    go(e)
+    e.seek(Math.round(e.logView()[0].endedAt! * 30))
+    e.edit(['notes', 'a'], 1)
+    expect(e.logView()[0].status).toBe('running')
+    e.run(build('t.ts', plan('noop')), 'keep-world')
+    expect(e.logView()[0].status).toBe('cancelled')
+  })
+  test('broken plans fail instead of breaking the simulator', () => {
+    for (const bad of [
+      `seq(false as any, noop)`, `ret(1).bind(() => {})`, `fail('x').recover(() => {})`, `update(w => {})`, `cmd(undefined as any)`,
+      `update(x => x).focus({ get: s => s, set: () => { throw new Error('lens') } })`,
+      `seq(cmd(Cmd.legs(true)), cmd(Cmd.line(pnp, { x: 500, y: -200, z: 300 } as any)))`, `cmd(Cmd.actuate(pnp, 'lift', 1000, 0))`,
+      `(() => { const f = () => seq(sleep(ms(30)), dyn(() => f())); return f() })()`,
+    ]) {
+      const e = run('t.ts', plan(bad))
+      expect([bad, go(e).status]).toEqual([bad, 'failed'])
+      structuredClone([e.tree(), e.frame()])
+      expect(JSON.stringify(e.world.pisa)).not.toContain('null,"vel"')
+    }
+  })
+  test('update cannot change the past', () => {
+    const e = run('t.ts', plan(`seq(sleep(sec(1)), update(w => { w.notes.a = 1; return w }))`))
+    go(e)
+    expect(e.world.notes.a).toBe(1)
+    e.seek(3)
+    expect(e.world.notes.a).toBeUndefined()
+  })
+  test('knocking a held brick does nothing, not even to the future', () => {
+    const e = run('04-build-a-wall.ts')
+    go(e, 300, () => !!e.world.pisa.pnp.holding)
+    const t = e.state.tick, id = e.world.pisa.pnp.holding!
+    go(e, 10)
+    const last = e.lastTick
+    e.seek(t)
+    e.knock(id, { x: 1, y: 0, z: 0 })
+    expect(e.lastTick).toBe(last)
+  })
+  test('what lay on a brick that is moved by hand falls', () => {
+    const e = new Engine()
+    const all = Object.values(e.world.bricks), low = all[0]
+    const top = all.find(b => b.pose.y === low.pose.y && b.pose.z === 50)!
+    e.edit(['bricks', low.id, 'pose', 'x'], low.pose.x + 600)
+    while (e.live) e.advance()
+    expect(e.world.bricks[top.id].pose.z).toBe(0)
+  })
+})
+
+describe('plans that have to cope', () => {
+  const finishes = (e: Engine) => {
+    const s = go(e, 4000)
+    expect([s.status, s.message]).toEqual(['done', undefined])
+    expect(isFinished(s.world)).toBe(true)
+  }
+  test('the brick being picked is knocked away', () => {
+    const e = run('04-build-a-wall.ts')
+    const grips = () => e.logView().filter(l => l.text === 'grip')
+    go(e, 300, () => grips().length > 0)
+    const id = (e.state.active.find(a => a.cmd.type === 'grip')!.s as { brick: string }).brick
+    e.knock(id, { x: 900, y: 0, z: 0 })
+    go(e, 0.5)
+    expect(grips()[0].status).toBe('failed')
+    expect(e.world.pisa.pnp.holding).toBeNull()
+    finishes(e)
+  })
+  test('the brick on the tray is taken away', () => {
+    const e = run('05-whole-fleet.ts')
+    go(e, 300, () => !!e.world.petra!.tray)
+    e.removeBrick(e.world.petra!.tray!)
+    go(e, 120)
+    expect(e.state.status).toBe('running')
+    expect(placed(e.world)).toBeGreaterThan(3)
+  })
+  test('Pisa is turned by hand where it stands', () => {
+    const e = run('04-build-a-wall.ts')
+    go(e, 300, () => e.logView().some(l => l.text.startsWith('line')))
+    e.stop()
+    e.edit(['pisa', 'pose', 'heading'], 90)
+    e.run(build('04-build-a-wall.ts'), 'keep-world')
+    finishes(e)
+  })
+  test('another design is built from the wall that is there', () => {
+    const src = require('node:fs').readFileSync('workspace/04-build-a-wall.ts', 'utf8') as string
+    const e = run('04-build-a-wall.ts')
+    go(e)
+    e.run(build('04-build-a-wall.ts', { '04-build-a-wall.ts': src.replace('courses: 5', 'courses: 3, origin: { x: 110, y: 0 }') }), 'keep-world')
+    finishes(e)
+  })
+  test('the fleet joins a site where Pisa has moved', () => {
+    const e = run('04-build-a-wall.ts')
+    go(e)
+    e.run(build('05-whole-fleet.ts'), 'keep-world')
+    finishes(e)
+  })
+  test('scattered bricks come to rest', () => {
+    for (const seed of [1, 15, 22]) {
+      const e = run('04-build-a-wall.ts'), r = rng(seed)
+      go(e)
+      for (let k = 0; k < 25; k++) {
+        const b = Object.values(e.world.bricks)
+        e.knock(b[Math.floor(r() * b.length)].id, { x: (r() - 0.5) * 1800, y: (r() - 0.5) * 1800, z: r() * 600 })
+        for (let i = 0; i < 20; i++) e.advance()
+      }
+      for (let i = 0; i < 1500 && e.live; i++) e.advance()
+      expect([seed, e.live]).toEqual([seed, false])
+    }
+  })
+})

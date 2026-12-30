@@ -85,7 +85,7 @@ const apart = (a: Pose2, b: Pose2) => Math.hypot(a.x - b.x, a.y - b.y)
 /** Stand at `at` with the legs planted. The rest of the fleet comes along. */
 export const standAt = (at: Pose2): SitePlan =>
   dyn<Site, Cmd>(site => {
-    const arrived = apart(site.pisa.pose, at) < 25
+    const arrived = apart(site.pisa.pose, at) < 25 && Math.abs(site.pisa.pose.heading - at.heading) < 3
     const move = seq(
       par(tuck(pnp), tuck(lns)),
       cmd(Cmd.legs(false)),
@@ -117,7 +117,20 @@ export const looseBricks = (site: Site, slot: Slot): Brick[] => {
   return free.filter(b => !covered(b)).sort((a, b) => cost(a) - cost(b))
 }
 
-/** Pick a brick that lies still at a known place. */
+/** Do two boxes overlap by more than a graze? Bricks on a site lie along the wall. */
+const clash = (a: { pose: Pose3; size: Brick['size'] }, b: { pose: Pose3; size: Brick['size'] }) =>
+  Math.abs(a.pose.x - b.pose.x) < (a.size.l + b.size.l) / 2 - 3 && Math.abs(a.pose.y - b.pose.y) < (a.size.w + b.size.w) / 2 - 3 &&
+  Math.abs(a.pose.z - b.pose.z) < (a.size.h + b.size.h) / 2 - 3
+
+/** A brick that lies where this slot is but does not fit it, such as part of an older wall. One that fits is used instead. */
+const inTheWay = (site: Site, slot: Slot): Brick | undefined => {
+  const all = Object.values(site.bricks)
+  const used = new Set(site.wall.slots.map(s => brickIn(site, s)?.id))
+  const under = (b: Brick) => all.some(o => clash(o, { ...b, pose: { ...b.pose, z: b.pose.z + b.size.h } }) && o.pose.z > b.pose.z + 20)
+  return all.find(b => !b.heldBy && b.asleep && !used.has(b.id) && !fits(b, slot) && clash(b, slot) && !under(b))
+}
+
+/** Pick a brick that lies still at a known place. Ends empty-handed if it is moved meanwhile. */
 export const pickUp = (brick: Brick): SitePlan => {
   const above = { ...brick.pose, z: brick.pose.z + 120 }
   return seq(
@@ -126,7 +139,10 @@ export const pickUp = (brick: Brick): SitePlan => {
     cmd(Cmd.line(pnp, brick.pose, 300)),
     cmd(Cmd.grip()),
     cmd(Cmd.line(pnp, above, 400)),
-  ).named(`pick up ${brick.id}`)
+  ).recover(reason => dyn<Site, Cmd>(s => {
+    const p = s.bricks[brick.id]?.pose
+    return p && Math.hypot(p.x - brick.pose.x, p.y - brick.pose.y, p.z - brick.pose.z) < 5 ? fail(reason) : noop
+  })).named(`pick up ${brick.id}`)
 }
 
 /** Have Petra put a fitting brick on its tray, then take it. */
@@ -145,7 +161,10 @@ const takeFromPetra = (slot: Slot): SitePlan =>
         const tray = toSite(s.petra!.pose, PETRA.tray)
         return travel(pnp, { ...tray, z: PETRA.tray.z + 120, yaw: s.petra!.pose.heading + PETRA.tray.yaw })
       })),
-      dyn<Site, Cmd>(s => pickUp(s.bricks[s.petra!.tray!])),
+      dyn<Site, Cmd>(s => {
+        const b = s.bricks[s.petra!.tray ?? '']
+        return b ? pickUp(b) : noop
+      }),
     )
   }).named('take from Petra')
 
@@ -154,8 +173,8 @@ export const putAside: SitePlan = dyn<Site, Cmd>(site => {
   const held = site.pisa.pnp.holding
   if (!held) return noop
   const { x, y } = site.pisa.pose
-  const free = (px: number, py: number) => Object.values(site.bricks).every(b => b.heldBy || Math.hypot(b.pose.x - px, b.pose.y - py) > 260)
-  for (const dy of [-600, -750, -900]) for (const dx of [300, 0, 600, -200, 800]) {
+  const free = (px: number, py: number) => Object.values(site.bricks).every(b => b.heldBy || Math.abs(b.pose.x - px) > 240 || Math.abs(b.pose.y - py) > 145)
+  for (const dy of [-600, -750, -900, -1050]) for (const dx of [300, 0, 600, -250, 900, -500]) {
     const at = { x: x + dx, y: y + dy, z: 0, yaw: 0 }
     if (!free(at.x, at.y) || !reaches(site.pisa.pose, pnp, at, 30)) continue
     const above = { ...at, z: 150 }
@@ -183,11 +202,18 @@ const bedVolume = (site: Site, slot: Slot) => ((slot.size.l * slot.size.w * site
 const lumpsAround = (site: Site, slot: Slot) =>
   Object.values(site.mortar).filter(m => Math.abs(m.pose.z - (slot.pose.z - site.wall.joint)) < 9 && Math.abs(m.pose.y - slot.pose.y) < slot.size.w / 2)
 
-/** Is there mortar for this brick to lie in already? */
-export const hasBed = (site: Site, slot: Slot) => {
+/** The part of the bed that still needs mortar, as fractions of the brick's length. */
+const bareBed = (site: Site, slot: Slot): [from: number, to: number] | undefined => {
   const under = lumpsAround(site, slot).filter(m => Math.abs(m.pose.x - slot.pose.x) < slot.size.l / 2)
-  return under.reduce((v, m) => v + m.volume, 0) > bedVolume(site, slot) * 0.6
+  if (under.reduce((v, m) => v + m.volume, 0) <= bedVolume(site, slot) * 0.6) return [0, 1]
+  // It has to reach both sides of the middle, or the brick tips off.
+  const reaches = (side: number) => under.some(m => (m.pose.x - slot.pose.x) * side + m.size.l / 2 > slot.size.l / 6)
+  const left = reaches(-1), right = reaches(1)
+  return left && right ? undefined : left ? [0.5, 1] : right ? [0, 0.5] : [0, 1]
 }
+
+/** Is there mortar for this brick to lie in already? */
+export const hasBed = (site: Site, slot: Slot) => !bareBed(site, slot)
 
 /** Fill the hopper from Panama when there is less than `litres` in it. */
 export const ensureHopper = (litres: number): SitePlan =>
@@ -215,7 +241,9 @@ export const ensureHopper = (litres: number): SitePlan =>
 /** Lay the bed for a brick, and butter the joints next to bricks that are already there. */
 export const layMortar = (slot: Slot): SitePlan =>
   dyn<Site, Cmd>(site => {
-    if (hasBed(site, slot)) return noop
+    const bare = bareBed(site, slot)
+    if (!bare) return noop
+    const litres = bedVolume(site, slot) * (bare[1] - bare[0])
     const j = site.wall.joint
     const { x, y } = slot.pose, z = slot.pose.z - j, half = slot.size.l / 2
     const neighbour = (side: 1 | -1) =>
@@ -224,14 +252,14 @@ export const layMortar = (slot: Slot): SitePlan =>
       const n = neighbour(s)
       return n && brickIn(site, n)
     })
-    const from = { x: x - half + 12, y, z: z + 24, yaw: 0 }
-    const to = { ...from, x: x + half - 12 }
+    const along = (k: number) => ({ x: x + (2 * k - 1) * (half - 12), y, z: z + 24, yaw: 0 })
+    const from = along(bare[0]), to = along(bare[1])
     return seq(
-      ensureHopper(bedVolume(site, slot) + 0.15),
+      ensureHopper(litres + 0.15),
       travel(lns, { ...from, z: z + 110 }),
       cmd(Cmd.line(lns, from, 300)),
       cmd(Cmd.vibrate(lns, true)),
-      cmd(Cmd.extrude(to, bedVolume(site, slot))),
+      cmd(Cmd.extrude(to, litres)),
       ...sides.map(side => {
         const jx = x + side * (half + j / 2)
         return seq(
@@ -277,18 +305,24 @@ export const placeBrick = (slot: Slot): SitePlan =>
     // Standing a little ahead of the brick covers the ones that follow, too.
     const prefer = slot.pose.x + 300
     const work = par<Site, Cmd>(holdBrickFor(slot), seq(layMortar(slot), tuck(lns)))
+    // The brick can get lost on the way. Then look again.
+    const set = dyn<Site, Cmd>(s => (s.pisa.pnp.holding ? setBrick(slot) : placeBrick(slot)))
+
+    const obstacle = inTheWay(site, slot)
+    const beside = obstacle && station(site, [{ arm: pnp, at: obstacle.pose }], obstacle.pose.x - 300, wallY)
+    if (obstacle && beside) return seq(standAt(beside), putAside, pickUp(obstacle), putAside, placeBrick(slot))
 
     const sources = ready || site.petra ? [undefined] : looseBricks(site, slot).slice(0, 12)
     if (!sources.length) return fail(`There is no loose ${slot.color} brick of ${slot.size.l} mm on the site`)
     for (const b of sources) {
       const at = station(site, b ? [...place, { arm: pnp, at: b.pose }] : place, prefer, wallY)
-      if (at) return seq(standAt(at), work, setBrick(slot))
+      if (at) return seq(standAt(at), work, set)
     }
     // No single place will do: fetch first, then come back.
     const fetch = station(site, [{ arm: pnp, at: sources[0]!.pose }], sources[0]!.pose.x - 300, wallY)
     const at = station(site, place, prefer, wallY)
     if (!fetch || !at) return fail(`Pisa cannot get to ${slot.id}`)
-    return seq(standAt(fetch), holdBrickFor(slot), dyn<Site, Cmd>(s => standAt(station(s, place, prefer, wallY)!)), work, setBrick(slot))
+    return seq(standAt(fetch), holdBrickFor(slot), dyn<Site, Cmd>(s => standAt(station(s, place, prefer, wallY)!)), work, set)
   }).named(`place ${slot.id}`)
 
 /** Keep placing the first missing brick until none is missing. */

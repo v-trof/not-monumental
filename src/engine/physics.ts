@@ -117,7 +117,7 @@ function wakeAbove(d: Draft, b: { id?: string; pose: Pose3; size: Size }) {
 function support(d: Draft, b: Brick, from: number) {
   const r = rect(b)
   const under: { z: number; r: Rect | null }[] = [{ z: 0, r: null }]
-  let z = 0
+  let z = 0, away = { nx: 0, ny: 0 }
   for (const k in d.w.bricks) {
     const o = d.w.bricks[k]
     if (o.id === b.id || o.heldBy) continue
@@ -126,6 +126,7 @@ function support(d: Draft, b: Brick, from: number) {
     const hit = overlap(r, rect(o))
     if (!hit || hit.depth < 2) continue
     under.push({ z: t, r: rect(o) })
+    if (t > z) away = hit
     z = Math.max(z, t)
   }
   for (const k in d.w.mortar) {
@@ -135,6 +136,7 @@ function support(d: Draft, b: Brick, from: number) {
     const hit = overlap(r, rect(m))
     if (!hit || hit.depth < 2) continue
     under.push({ z: t, r: rect(m) })
+    if (t > z) away = hit
     z = Math.max(z, t)
   }
   // Which parts of the footprint are carried at (about) that height?
@@ -152,9 +154,11 @@ function support(d: Draft, b: Brick, from: number) {
     if (j >= 0) seen[3] = true
   }
   const stable = seen.every(Boolean)
+  // Hanging on by less than the points checked: straight off whatever it hangs on.
+  if (!n) return { z, stable: z === 0, slip: { x: away.nx, y: away.ny } }
   // Slide away from the side that is carried.
   const len = Math.hypot(sx, sy) || 1
-  const lx = n ? -sx / len : 0, ly = n ? -sy / len : 0
+  const lx = -sx / len, ly = -sy / len
   return { z, stable: z === 0 || stable, slip: { x: c * lx - s * ly, y: s * lx + c * ly } }
 }
 

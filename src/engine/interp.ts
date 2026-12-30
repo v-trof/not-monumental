@@ -41,9 +41,13 @@ export interface Ctx {
 }
 
 const KEEP_ITERATIONS = 200
+/** Longest node id, which is its path. Deeper trees would overflow the stack. */
+const MAX_PATH = 3000
+/** Stands in for something that is not a plan, such as the `false` in `seq(ready && move)`. */
+const NOT_A_PLAN = { node: { tag: 'fail', reason: 'Expected a plan here, but got something else. Use `noop` to do nothing.' } } as unknown as AnyPlan
 
 export const start = (plan: AnyPlan, id: string, now: number): Exec => ({
-  id, plan, status: 'pending', startedAt: now, kids: [], count: 0,
+  id, plan: plan?.node ? plan : NOT_A_PLAN, status: 'pending', startedAt: now, kids: [], count: 0,
 })
 
 /** Thrown through `step` to abandon a tick (breakpoints). Never caught as a plan failure. */
@@ -69,6 +73,8 @@ export function step(x0: Exec, ctx: Ctx): Exec {
   if (x.status === 'pending') {
     if (--ctx.budget.left < 0)
       return { ...x, status: 'failed', endedAt: ctx.now, error: 'The plan keeps going without any time passing. Is there a loop with no command in it?' }
+    if (x.id.length > MAX_PATH)
+      return { ...x, status: 'failed', endedAt: ctx.now, error: 'Plans are nested too deep. To repeat something, use `while_` instead of a plan that starts itself.' }
     ctx.enter(x.plan, x.id)
     x = { ...x, status: 'running', startedAt: ctx.now }
   }
@@ -104,7 +110,10 @@ export function step(x0: Exec, ctx: Ctx): Exec {
 
   switch (node.tag) {
     case 'prim': {
-      if (x.cmd === undefined) return { ...x, cmd: ctx.send(node.eff, node.duration, x.plan) }
+      if (x.cmd === undefined) {
+        const r = attempt(() => ctx.send(node.eff, node.duration, x.plan))
+        return r.ok ? { ...x, cmd: r.value } : failed(r.error)
+      }
       const s = ctx.poll(x.cmd)
       if (s.status === 'ok') return done([])
       if (s.status === 'failed') return failed(s.error ?? 'command failed')
@@ -173,10 +182,9 @@ export function step(x0: Exec, ctx: Ctx): Exec {
     }
     case 'sleep': return ctx.now - x.startedAt >= node.duration.ms / 1000 - 1e-9 ? done([]) : x
     case 'update': {
-      const r = attempt(() => node.fun(ctx.world()))
-      if (!r.ok) return failed(r.error)
-      ctx.setWorld(r.value)
-      return done([])
+      // It gets its own copy, so that changing it in place cannot change the past.
+      const r = attempt(() => ctx.setWorld(node.fun(structuredClone(ctx.world()))))
+      return r.ok ? done([]) : failed(r.error)
     }
     case 'bind': {
       let a = x.kids[0] ?? start(node.act, `${x.id}.0`, ctx.now)

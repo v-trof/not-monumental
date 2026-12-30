@@ -5,7 +5,7 @@
  * It can write files, so it only listens on this machine and only answers our
  * own pages: see `trusted`.
  */
-import { existsSync, mkdirSync, realpathSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, realpathSync } from 'node:fs'
 import { readdir, rename, rm } from 'node:fs/promises'
 import { dirname, join, relative, resolve, sep } from 'node:path'
 import { pathToFileURL, fileURLToPath } from 'node:url'
@@ -44,7 +44,9 @@ const DEVICE = /^(con|prn|aux|nul|com\d|lpt\d)(\.|$)/i
 
 /** The real path of the nearest part of `path` that exists, so links cannot lead out of the workspace. */
 function realAncestor(path: string): string {
-  for (let p = path; ; p = dirname(p)) if (existsSync(p) || dirname(p) === p) return realpathSync(p)
+  // A link to nowhere counts as existing, so that resolving it fails instead of writing through it.
+  const exists = (p: string) => existsSync(p) || !!lstatSync(p, { throwIfNoEntry: false })
+  for (let p = path; ; p = dirname(p)) if (exists(p) || dirname(p) === p) return realpathSync(p)
 }
 
 /** Turns a workspace-relative path from the browser into a path on disk, or throws. */

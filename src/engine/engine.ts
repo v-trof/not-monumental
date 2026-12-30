@@ -7,12 +7,12 @@
  * which works because a tick is a pure function of the state before it.
  */
 import type { Loc } from '../core/plan.ts'
-import { cmdText, defineSite, isPlaced, stretcherBond, type Cmd, type Site } from '../core/site.ts'
+import { cmdText, defineSite, isPlaced, stretcherBond, type Cmd, type Pose2, type Site } from '../core/site.ts'
 import { activeLocs, cancel, Interrupt, start, step, type AnyPlan, type Ctx, type Exec } from './interp.ts'
 import { Draft, released } from './physics.ts'
 import type { Built } from './build.ts'
 import type { Frame, LogEntry, PlanNodeView, RunMode, RunStatus, TimelineMark } from './protocol.ts'
-import { halt, send, settling, TICK, tick, type Active } from './sim.ts'
+import { halt, send, settling, TICK, tick, uses, type Active } from './sim.ts'
 
 type State = {
   readonly tick: number
@@ -30,6 +30,8 @@ type State = {
 const RECENT = 1800
 const KEYFRAME = 30
 const BUDGET = 20_000
+/** Levels of the tree that are shown. Browsers cannot send much deeper ones between threads. */
+const MAX_DEPTH = 200
 
 export class Engine {
   private states: State[]
@@ -38,8 +40,8 @@ export class Engine {
   private logById = new Map<number, LogEntry>()
   private marks: TimelineMark[] = []
   private breakpoints: Loc[] = []
-  /** Breakpoint we are standing on; it does not stop us again when we continue. */
-  private passing: Loc | null = null
+  /** Breakpoints this tick already stopped at; they do not stop us again when we continue. */
+  private passing: Loc[] = []
   private expanded = new Set<string>()
   private pristine = true
   private ticking = 0
@@ -62,7 +64,7 @@ export class Engine {
   }
 
   run(b: Built, mode: RunMode, paused = false) {
-    this.branch()
+    this.stop()
     let world = this.cur.world
     const own = b.site
     if (own && (mode === 'fresh' || this.pristine)) {
@@ -70,11 +72,16 @@ export class Engine {
       world = this.cur.world
     }
     // Reality stays; the goal and any machine that was not there yet are new.
-    else if (own) world = { ...world, wall: own.wall, petra: world.petra ?? own.petra, panama: world.panama ?? own.panama }
+    // Those arrive in their place relative to Pisa, which may have driven to where they would stand.
+    else if (own) {
+      const dx = world.pisa.pose.x - own.pisa.pose.x, dy = world.pisa.pose.y - own.pisa.pose.y
+      const beside = <M extends { pose: Pose2 }>(m: M | null) => m && { ...m, pose: { ...m.pose, x: m.pose.x + dx, y: m.pose.y + dy } }
+      world = { ...world, wall: own.wall, petra: world.petra ?? beside(own.petra), panama: world.panama ?? beside(own.panama) }
+    }
     world = halt(world)
     this.pristine = false
     const runId = this.cur.runId + 1
-    this.passing = null
+    this.passing = []
     this.expanded.clear()
     this.marks.push({ tick: this.cur.tick, kind: 'run', label: `Run ${runId}` })
     this.replace({
@@ -114,7 +121,7 @@ export class Engine {
     this.playing = false
     const last = this.states.at(-1)!
     if (last.status === 'running') this.states[this.states.length - 1] = { ...last, status: 'paused' }
-    this.passing = null
+    this.passing = []
     this.cur = this.at(Math.max(this.states[0].tick, Math.min(last.tick, Math.round(t))))
     this.version++
   }
@@ -177,8 +184,8 @@ export class Engine {
   }
 
   knock(id: string, v: { x: number; y: number; z: number }) {
+    if (!this.cur.world.bricks[id] || this.cur.world.bricks[id].heldBy) return
     this.meddle(d => {
-      if (!d.w.bricks[id] || d.w.bricks[id].heldBy) return
       const b = d.brick(id)
       released(d, b)
       b.vel = { ...v }
@@ -207,7 +214,14 @@ export class Engine {
       c[path[i]] = set(o?.[path[i]], i + 1)
       return c
     }
-    let world: Site = set(this.cur.world, 0)
+    let from = this.cur.world
+    const moved = path[0] === 'bricks' && from.bricks[path[1]]
+    if (moved && !moved.heldBy) {
+      const d = new Draft(from)
+      released(d, moved)
+      from = d.w
+    }
+    let world: Site = set(from, 0)
     // A joint moved by hand stays there.
     const [a, arm, js, j, leaf] = path as string[]
     if (a === 'pisa' && js === 'joints' && leaf === 'pos') {
@@ -233,15 +247,17 @@ export class Engine {
     const c = this.cur
     if (c.status !== 'running') {
       if (!settling(c.world)) return
-      const r = tick(c.world, [], c.tick * TICK)
-      this.push({ ...c, tick: c.tick + 1, world: r.world, keep: true })
+      let { world } = tick(halt(c.world), [], c.tick * TICK)
+      // The robots are on hold too, and carry on from here.
+      if (c.status === 'paused') world = { ...world, pisa: c.world.pisa, petra: c.world.petra, panama: c.world.panama }
+      this.push({ ...c, tick: c.tick + 1, world, keep: true })
       return
     }
     try {
       this.push(this.next(c, true))
     } catch (e) {
-      if (!(e instanceof Interrupt)) throw e
-      this.passing = e.loc
+      if (!(e instanceof Interrupt)) return this.crash(c, e)
+      this.passing.push(e.loc)
       this.playing = false
       this.replace({ ...c, status: 'paused', message: `Breakpoint at ${e.loc.file}:${e.loc.line}` })
     }
@@ -249,19 +265,37 @@ export class Engine {
     if (n.status !== 'running') this.playing = false
   }
 
+  /** Something in the plan broke the simulator itself. That fails the plan; it must not stop the clock. */
+  private crash(c: State, e: unknown) {
+    const message = e instanceof Error ? `${e.name}: ${e.message}` : String(e)
+    const tick = c.tick + 1, time = tick * TICK
+    for (const a of c.active) this.closeLog(a.id, 'cancelled')
+    this.marks.push({ tick, kind: 'fail', label: message })
+    this.openLog({ id: -tick, runId: c.runId, time: c.tick * TICK, tick: c.tick, endedAt: time, machine: 'plan', text: 'plan failed', status: 'failed', error: message })
+    this.playing = false
+    this.push({
+      ...c, tick, world: { ...halt(c.world), time }, active: [], status: 'failed', message, keep: true,
+      exec: c.exec && { ...c.exec, kids: [], status: 'failed', error: message, endedAt: time },
+    })
+  }
+
   /** The state after `c`. With `live` off it recomputes history and touches nothing else. */
   private next(c: State, live: boolean): State {
     const now = c.tick * TICK
     this.ticking = c.tick
+    this.passes++
     let world = c.world, nextCmd = c.nextCmd
     let active: Active[] = [...c.active]
     const sent: { a: Active; loc?: Loc }[] = []
-    const cancelled: number[] = []
+    const cancelled: Active[] = []
     const passing = this.passing
     const ctx: Ctx = {
       now, budget: { left: BUDGET },
       world: () => world,
-      setWorld: w => void (world = w),
+      setWorld: w => {
+        if (!w?.pisa || !w.bricks || !w.mortar || !w.wall) throw new Error('`update` has to return the whole world')
+        world = w
+      },
       send: (eff, duration, plan) => {
         const a = send(world, active, nextCmd++, eff as Cmd, now, (duration?.ms ?? 0) / 1000)
         active.push(a)
@@ -273,21 +307,21 @@ export class Engine {
         const a = active.find(x => x.id === id)
         if (a?.state.status !== 'running') return
         active = active.filter(x => x.id !== id)
-        cancelled.push(id)
+        cancelled.push(a)
       },
       enter: plan => {
         const l = plan.loc
         if (!live || !l || !this.breakpoints.length) return
-        if (passing && passing.file === l.file && passing.line === l.line) return
+        if (passing.some(p => p.file === l.file && p.line === l.line)) return
         if (this.breakpoints.some(b => b.file === l.file && b.line === l.line)) throw new Interrupt(l)
       },
     }
     // Commands that ended last tick have been seen by the plan after this step.
     const ended = active.filter(a => a.state.status !== 'running').map(a => a.id)
     const exec = c.exec && step(c.exec, ctx)
-    if (live) this.passing = null
+    if (live) this.passing = []
     active = active.filter(a => !ended.includes(a.id))
-    if (cancelled.length) world = haltArms(world, active)
+    if (cancelled.length) world = haltArms(world, active, cancelled)
 
     let status: RunStatus = 'running', message: string | undefined
     if (exec?.status === 'done') status = 'done'
@@ -301,9 +335,9 @@ export class Engine {
 
     if (live) {
       for (const { a, loc } of sent) this.openLog({
-        id: a.id, runId: c.runId, time: now, tick: c.tick, machine: a.cmd.machine, text: cmdText(a.cmd), cmd: a.cmd, status: 'running', loc,
+        id: a.id, runId: c.runId, time: now, tick: c.tick, machine: a.cmd?.machine ?? 'plan', text: textOf(a.cmd), cmd: a.cmd, status: 'running', loc,
       })
-      for (const id of cancelled) this.closeLog(id, 'cancelled', now)
+      for (const { id } of cancelled) this.closeLog(id, 'cancelled', now)
       for (const a of r.active) if (a.state.status !== 'running') this.closeLog(a.id, a.state.status === 'ok' ? 'ok' : 'failed', now + TICK, a.state.error)
       if (r.world.bricks !== c.world.bricks) this.markPlaced(c.world, r.world, t)
       if (status !== 'running') {
@@ -365,7 +399,8 @@ export class Engine {
     this.states.push(this.cur)
     this.log = this.log.filter(l => l.tick < t)
     this.logById = new Map(this.log.map(l => [l.id, l]))
-    for (const l of this.log) if (l.endedAt !== undefined && l.endedAt > now + 1e-9) Object.assign(l, { status: 'running', endedAt: undefined, error: undefined })
+    const active = new Set(this.cur.active.filter(a => a.state.status === 'running').map(a => a.id))
+    for (const l of this.log) if (l.endedAt !== undefined && (l.endedAt > now + 1e-9 || active.has(l.id))) Object.assign(l, { status: 'running', endedAt: undefined, error: undefined })
     this.marks = this.marks.filter(m => m.tick <= t)
     this.version++
   }
@@ -385,6 +420,8 @@ export class Engine {
 
   /** Tick being computed; the worker derives `Math.random` from it, to keep plans repeatable. */
   get clock() { return this.ticking }
+  /** Counts computed ticks. The same tick can be computed again, and must then draw the same numbers. */
+  passes = 0
 
   // --- Views ---
 
@@ -409,7 +446,7 @@ export class Engine {
     // Children that have not started are known only for these.
     const rest: AnyPlan[] = n.tag === 'seq' || n.tag === 'par' || n.tag === 'race' ? n.inner.slice(x.kids.length) : []
     v.childCount = x.kids.length + rest.length
-    if (v.childCount && (x.status === 'running' || x.status === 'failed' || depth === 0 || this.expanded.has(x.id))) v.children = [
+    if (v.childCount && depth < MAX_DEPTH && (x.status === 'running' || x.status === 'failed' || depth === 0 || this.expanded.has(x.id))) v.children = [
       ...x.kids.map(k => this.view(k, depth + 1)),
       ...rest.slice(0, 100).map((p, i) => this.view(start(p, `${x.id}.${x.kids.length + i}`, 0), depth + 1)),
     ]
@@ -417,19 +454,24 @@ export class Engine {
   }
 }
 
-/** Arms whose straight-line move was cancelled must not coast. */
-function haltArms(w: Site, active: readonly Active[]): Site {
+/** Joints whose move was cancelled must not coast. */
+function haltArms(w: Site, active: readonly Active[], cancelled: readonly Active[]): Site {
   const pisa = structuredClone(w.pisa)
-  for (const arm of ['pnp', 'lns'] as const) {
-    if (active.some(a => a.cmd.machine === arm && a.state.status === 'running')) continue
-    for (const j of Object.values(pisa[arm].joints)) Object.assign(j, { target: j.pos, vel: 0 })
-  }
+  const busy = new Set(active.filter(a => a.state.status === 'running').flatMap(a => uses(a.cmd)))
+  const loose = new Set(cancelled.flatMap(a => uses(a.cmd)).filter(u => !busy.has(u)))
+  for (const arm of ['pnp', 'lns'] as const)
+    for (const [name, j] of Object.entries(pisa[arm].joints)) if (loose.has(`${arm} ${name}`)) Object.assign(j, { target: j.pos, vel: 0 })
   pisa.speed = 0
   return {
     ...w, pisa,
     petra: w.petra && { ...w.petra, speed: 0, dispense: active.some(a => a.cmd.type === 'dispense') ? w.petra.dispense : null },
     panama: w.panama && { ...w.panama, speed: 0, pouring: active.some(a => a.cmd.type === 'pour') && w.panama.pouring },
   }
+}
+
+/** Also for commands that are missing parts, which get refused but are still shown. */
+const textOf = (c: Cmd) => {
+  try { return cmdText(c) } catch { return String(c?.type ?? 'not a command') }
 }
 
 const source = (f: Function) => {
@@ -441,7 +483,7 @@ const source = (f: Function) => {
 function describe(p: AnyPlan): Pick<PlanNodeView, 'tag' | 'label' | 'machine'> {
   const n = p.node, tag = n.tag
   switch (n.tag) {
-    case 'prim': return { tag, label: cmdText(n.eff), machine: n.eff.machine }
+    case 'prim': return { tag, label: textOf(n.eff), machine: n.eff?.machine }
     case 'named': return { tag, label: n.name }
     case 'seq':
     case 'par':

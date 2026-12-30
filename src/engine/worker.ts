@@ -10,13 +10,13 @@ let built: Built | null = null
 let sentVersion = -1, sentMarks = -1, dirty = true, traceAt = 0
 
 // Plans must be repeatable, so chance comes from the simulated clock.
-let draws = 0, drawTick = -1
+let draws = 0, drawPass = -1
 Math.random = () => {
-  if (drawTick !== engine.clock) {
-    drawTick = engine.clock
+  if (drawPass !== engine.passes) {
+    drawPass = engine.passes
     draws = 0
   }
-  const x = Math.sin((drawTick + 1) * 12.9898 + ++draws * 78.233) * 43758.5453
+  const x = Math.sin((engine.clock + 1) * 12.9898 + ++draws * 78.233) * 43758.5453
   return x - Math.floor(x)
 }
 

@@ -28,7 +28,7 @@ const near = (a: number, b: number) => Math.abs(wrap(a - b))
 const nearFlat = (a: number, b: number) => Math.min(near(a, b), near(a + 180, b))
 
 /** What a command occupies while it runs. Two commands cannot use the same thing at once. */
-function uses(c: Cmd): string[] {
+export function uses(c: Cmd): string[] {
   switch (c.type) {
     case 'actuate':
     case 'setpoint': return [`${c.machine} ${c.joint}`]
@@ -53,8 +53,26 @@ const noise = (seed: number) => {
 type Fail = { fail: string }
 const fail = (reason: string): Fail => ({ fail: reason })
 
+/** The first number in a command that would break the simulation, if any. */
+function badNumber(c: Cmd): string | undefined {
+  const x = c as any
+  const need: [string, unknown][] =
+    c.type === 'line' || c.type === 'extrude' ? ['x', 'y', 'z', 'yaw'].map(k => [`to.${k}`, x.to?.[k]])
+    : c.type === 'drive' ? ['x', 'y', 'heading'].map(k => [`to.${k}`, x.to?.[k]])
+    : c.type === 'pour' ? [['litres', x.litres]] : []
+  if (c.type === 'extrude') need.push(['volume', x.volume])
+  for (const [k, v] of need) if (!Number.isFinite(v)) return `${k} is ${v}, not a number`
+  if (x.speed !== undefined && !(x.speed > 0)) return `speed is ${x.speed}, but must be more than 0`
+}
+
+/** Is a brick between the jaws? */
+const inJaws = (b: { pose: Pose3 }, t: Pose3) =>
+  Math.hypot(b.pose.x - t.x, b.pose.y - t.y) <= 20 && Math.abs(b.pose.z - t.z) <= 12 && nearFlat(b.pose.yaw, t.yaw) <= 6
+
 /** Check a command and set up its private state. */
 function begin(w: Site, c: Cmd, id: number): Fail | { s: any } {
+  const bad = badNumber(c)
+  if (bad) return fail(`${c.type}: ${bad}`)
   const planted = () => (w.pisa.legs < 1 ? fail(`${c.type} needs the legs planted. Send Cmd.legs(true) first.`) : null)
   switch (c.type) {
     case 'actuate':
@@ -89,7 +107,7 @@ function begin(w: Site, c: Cmd, id: number): Fail | { s: any } {
       let best: { id: string; d: number } | undefined
       for (const k in w.bricks) {
         const b = w.bricks[k], d = Math.hypot(b.pose.x - t.x, b.pose.y - t.y)
-        if (b.heldBy === 'pnp' || d > 20 || Math.abs(b.pose.z - t.z) > 12 || nearFlat(b.pose.yaw, t.yaw) > 6) continue
+        if (b.heldBy === 'pnp' || !inJaws(b, t)) continue
         if (!best || d < best.d) best = { id: k, d }
       }
       return best ? { s: { brick: best.id } } : fail(`No brick between the jaws at ${Math.round(t.x)}, ${Math.round(t.y)}, ${Math.round(t.z)}`)
@@ -218,6 +236,7 @@ function advance(d: Draft, a: Active, dt: number): { s: any } | { done: true } |
       if (!b) return fail('The brick is gone')
       g.jaw = Math.max(b.size.w, g.jaw - 180 * dt)
       if (g.jaw > b.size.w) return { s: a.s }
+      if (!inJaws(b, toolPose(w, 'pnp'))) return fail('The brick moved away')
       const mine = d.brick(b.id)
       released(d, mine)
       if (w.petra?.tray === b.id) w.petra.tray = null
@@ -302,7 +321,7 @@ const TURN = 55
 function advanceDrive(d: Draft, a: Active, dt: number): { s: any } | { done: true } | Fail {
   const w = d.w, c = a.cmd as Extract<Cmd, { type: 'drive' }>
   const m = c.machine === 'wagon' ? w.pisa : w[c.machine]!
-  const s = { ...a.s }
+  const s = { ...a.s }, was = machineRect(m.pose)
   m.pose = { ...m.pose }
   const turn = (to: number) => {
     const left = wrap(to - m.pose.heading)
@@ -330,7 +349,10 @@ function advanceDrive(d: Draft, a: Active, dt: number): { s: any } | { done: tru
     }
   } else if (s.phase === 2 && turn(s.to.heading)) return { done: true }
   for (const [name, o] of [['pisa', w.pisa], ['petra', w.petra], ['panama', w.panama]] as const)
-    if (o && o !== m && overlap(machineRect(m.pose), machineRect(o.pose))) {
+    if (o && o !== m) {
+      const hit = overlap(machineRect(m.pose), machineRect(o.pose))
+      // Already touching (moved there by hand): it may still drive away.
+      if (!hit || hit.depth <= (overlap(was, machineRect(o.pose))?.depth ?? 0) + 1e-6) continue
       m.speed = 0
       m.pose = a.s.last ?? a.s.start
       return fail(`Stopped: ${c.machine} would hit ${name}`)

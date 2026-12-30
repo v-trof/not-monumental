@@ -255,7 +255,13 @@ class Workspace {
     const lines = this.breakpoints.get().filter(b => b.file === from).map(b => b.line)
     const tabs = this.tabs.get().map(t => (t === old ? this.uri(to) : t))
     this.drop(from)
-    this.addDoc(to, text, d.hash)
+    const n = this.addDoc(to, text, d.hash)
+    // Unsaved text (typed meanwhile, or that could not be written) is still unsaved.
+    if (d.state === 'conflict') this.setState(n, 'conflict', d.error)
+    else if (d.state !== 'saved') {
+      this.setState(n, 'dirty')
+      void this.save(to)
+    }
     for (const l of lines) this.toggleBreakpoint(to, l)
     this.tabs.set(tabs)
     if (wasActive) this.active.set(this.uri(to))
