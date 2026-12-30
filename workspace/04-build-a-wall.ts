@@ -13,8 +13,8 @@ export const site = defineSite({
   wall,
   pisa: { x: 700, y: -800, heading: 0 },
   depots: [
-    { at: { x: 900, y: -1330 }, bricks: 24 },
-    { at: { x: 1180, y: -1330 }, bricks: 6, half: true, perLayer: 3 },
+    { at: { x: 900, y: -1330 }, bricks: 40 },
+    { at: { x: 1180, y: -1330 }, bricks: 12, half: true },
   ],
 })
 

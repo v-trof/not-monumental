@@ -1,4 +1,3 @@
-import { AlertDialog } from '@base-ui/react/alert-dialog'
 import { Button } from '@base-ui/react/button'
 import { Toggle } from '@base-ui/react/toggle'
 import { ToggleGroup } from '@base-ui/react/toggle-group'
@@ -11,7 +10,7 @@ import { workspace } from './workspace.ts'
 const SPEEDS = [0.25, 0.5, 1, 2, 4, 8, 16, 32].map(value => ({ value, label: `${value}x` }))
 
 export function Toolbar() {
-  const f = useSelect(client.frame, f => ({ live: isLive(f), running: f?.status === 'running', past: isPast(f), speed: f?.speed ?? 1, any: !!f && f.runId > 0 }), shallow)
+  const f = useSelect(client.frame, f => ({ live: isLive(f), running: f?.status === 'running', past: isPast(f), speed: f?.speed ?? 1, any: !!f && f.runId > 0, loaded: !!f }), shallow)
   const e = useStore(entry), pin = useStore(pinned), m = useStore(mode)
   const files = useStore(workspace.view).files.map(x => x.path)
   const plans = files.filter(p => !p.startsWith('lib/'))
@@ -40,29 +39,11 @@ export function Toolbar() {
         <Tip text="Run continues from the bricks and mortar already there"><Toggle value="keep-world">Keep world</Toggle></Tip>
         <Tip text="Run starts from the plan's own site"><Toggle value="fresh">Fresh site</Toggle></Tip>
       </ToggleGroup>
-      <ResetWorld />
+      <Tip text="Put the plan's starting site back. The timeline still holds what came before">
+        <Button className="button" disabled={!f.loaded} focusableWhenDisabled onClick={() => client.send({ type: 'reset-world' })}><Icon of={RotateCcw} />Reset world</Button>
+      </Tip>
       <Status />
     </header>
-  )
-}
-
-function ResetWorld() {
-  const any = useSelect(client.frame, f => !!f)
-  return (
-    <AlertDialog.Root>
-      <AlertDialog.Trigger className="button" disabled={!any}><Icon of={RotateCcw} />Reset world</AlertDialog.Trigger>
-      <AlertDialog.Portal>
-        <AlertDialog.Backdrop className="backdrop" />
-        <AlertDialog.Popup className="dialog">
-          <AlertDialog.Title>Reset the world?</AlertDialog.Title>
-          <AlertDialog.Description>Placed bricks, mortar and the recorded history are lost.</AlertDialog.Description>
-          <div className="dialog-actions">
-            <AlertDialog.Close className="button">Cancel</AlertDialog.Close>
-            <AlertDialog.Close className="button danger" onClick={() => client.send({ type: 'reset-world' })}>Reset world</AlertDialog.Close>
-          </div>
-        </AlertDialog.Popup>
-      </AlertDialog.Portal>
-    </AlertDialog.Root>
   )
 }
 

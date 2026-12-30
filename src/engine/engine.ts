@@ -65,12 +65,12 @@ export class Engine {
     this.branch()
     let world = this.cur.world
     const own = b.site
-    if (own && (mode === 'fresh' || this.pristine)) world = own
-    else if (own) {
-      // Reality stays; the goal and any machine that was not there yet are new.
-      world = { ...world, wall: own.wall, petra: world.petra ?? own.petra, panama: world.panama ?? own.panama }
-      if (settling(world)) world = { ...world }
+    if (own && (mode === 'fresh' || this.pristine)) {
+      this.swapWorld(own)
+      world = this.cur.world
     }
+    // Reality stays; the goal and any machine that was not there yet are new.
+    else if (own) world = { ...world, wall: own.wall, petra: world.petra ?? own.petra, panama: world.panama ?? own.panama }
     world = halt(world)
     this.pristine = false
     const runId = this.cur.runId + 1
@@ -156,7 +156,16 @@ export class Engine {
   resetWorld(site: Site) {
     this.stop()
     this.branch()
-    this.replace({ ...this.cur, world: site, exec: null, active: [], status: 'idle', message: undefined })
+    this.swapWorld(site)
+    this.replace({ ...this.cur, exec: null, active: [], status: 'idle', message: undefined })
+  }
+
+  /** A different site from the next tick on, so the old one stays in history. */
+  private swapWorld(site: Site) {
+    const tick = this.cur.tick + (this.pristine ? 0 : 1)
+    const next = { ...this.cur, tick, world: { ...site, time: tick * TICK }, keep: true }
+    if (this.pristine) this.replace(next)
+    else this.push(next)
   }
 
   meddle(f: (d: Draft) => void) {

@@ -154,6 +154,15 @@ describe('time travel', () => {
     go(e)
     expect(JSON.stringify(e.world.bricks)).toBe(end)
   })
+  test('the world before a reset can still be visited', () => {
+    const e = run('04-build-a-wall.ts')
+    go(e, 100)
+    const t = e.state.tick, n = placed(e.world)
+    e.resetWorld(build('04-build-a-wall.ts').site!)
+    expect(placed(e.world)).toBe(0)
+    e.seek(t)
+    expect(placed(e.world)).toBe(n)
+  })
   test('stepping moves from command to command, both ways', () => {
     const e = run('01-first-command.ts')
     e.pause()

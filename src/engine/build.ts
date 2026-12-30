@@ -38,7 +38,7 @@ export function buildPlan(files: Record<string, string>, entry: string): Built {
     let code: string
     try {
       // Sucrase keeps every token on its own line, so stack traces need no source maps.
-      code = transform(source, { transforms: ['typescript', 'imports'], filePath: path, production: true }).code
+      code = transform(source, { transforms: ['typescript', 'imports'], filePath: path, production: true, disableESTransforms: true }).code
     } catch (e: any) {
       throw new BuildFailure(String(e.message).replace(/^Error transforming [^:]*: /, ''), e.loc ? { file: path, line: e.loc.line } : undefined)
     }
